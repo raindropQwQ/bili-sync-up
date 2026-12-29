@@ -12984,8 +12984,8 @@ mod config_update_tests {
     }
 
     #[test]
-    fn filename_strict_cleaning_defaults_to_enabled() {
-        assert!(Config::default().filename_strict_cleaning);
+    fn filename_strict_cleaning_defaults_to_disabled() {
+        assert!(!Config::default().filename_strict_cleaning);
     }
 
     #[test]

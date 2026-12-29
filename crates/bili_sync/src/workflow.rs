@@ -1127,6 +1127,17 @@ fn is_submission_ugc_collection_video(video_source: &VideoSourceEnum, video_mode
             .unwrap_or(false)
 }
 
+/// 投稿源中的 UGC 合集/系列归属是否参与「合集化」布局、季集编号与合集元数据。
+///
+/// 仅 `collection_folder_mode = "up_seasonal"` 才启用合集化；其它模式（如 separate）
+/// 保持旧行为：投稿源按单个视频展平，不再按 B 站合集聚合，也不让 UGC 合集归属影响
+/// 多P 视频的 Season 编号与 NFO 季集号。数据库中仍然保留 season_id / episode_number
+/// 作为归属元数据，但不用于展示与目录结构。
+fn submission_collection_aggregation_enabled(video_source: &VideoSourceEnum, video_model: &video::Model) -> bool {
+    is_submission_ugc_collection_video(video_source, video_model)
+        && crate::config::reload_config().collection_folder_mode.as_ref() == "up_seasonal"
+}
+
 // 新增：番剧季信息结构体
 #[derive(Debug, Clone)]
 pub struct SeasonInfo {
@@ -2835,9 +2846,7 @@ pub async fn fetch_video_details(
                                 debug!("视频 {} 没有staff信息", video_model.bvid);
                             }
 
-                            if matches!(video_source, VideoSourceEnum::Submission(_))
-                                && crate::config::reload_config().collection_folder_mode.as_ref() == "up_seasonal"
-                            {
+                            if matches!(video_source, VideoSourceEnum::Submission(_)) {
                                 if let Some(ugc) = ugc_season.as_ref() {
                                     if ugc.mid == Some(video_model_mut.upper_id) {
                                         if let Some(id_value) = ugc.id.as_ref() {
@@ -4793,8 +4802,9 @@ async fn download_video_pages(
         }
     }
 
-    // 投稿源中的UGC合集视频（有season_id）也按合集逻辑处理（仅路径/命名相关）
-    let is_submission_collection_video = is_submission_ugc_collection_video(video_source, &final_video_model);
+    // 投稿源中的UGC合集视频（有season_id）仅在 up_seasonal 模式下按合集逻辑处理；
+    // separate 等模式保持展平合集行为（单个视频独立目录，不聚合到合集 Season）。
+    let is_submission_collection_video = submission_collection_aggregation_enabled(video_source, &final_video_model);
 
     // 统一“合集类视频”判定：真实合集源 + 投稿源中的UGC合集视频
     let is_collection = is_collection_source || is_submission_collection_video;
@@ -5285,9 +5295,9 @@ async fn download_video_pages(
 
     let current_config = crate::config::reload_config();
     let collection_use_season_structure = current_config.collection_use_season_structure
-        || collection_aggregate_enabled
         || (current_config.collection_folder_mode.as_ref() == "up_seasonal"
-            && !matches!(video_source, VideoSourceEnum::Collection(_)));
+            && !matches!(video_source, VideoSourceEnum::Collection(_)))
+        || collection_aggregate_enabled;
     // 使用UP主昵称作为文件夹名，并使用首字进行分类
     let upper_name = crate::utils::filenamify::filenamify(&final_video_model.upper_name);
     if upper_name.is_empty() {
@@ -5851,8 +5861,12 @@ async fn download_video_pages(
                 },
             };
 
+            // separate 等非 up_seasonal 模式下投稿源保持展平合集行为，不为多P视频套用
+            // UP 主页 /lists 作为 TVShow/Season 的 uniqueid/link，避免不同视频互相串库。
+            let submission_collection_aggregated =
+                submission_collection_aggregation_enabled(video_source, &final_video_model);
             let collection_plot_link_override = match video_source {
-                VideoSourceEnum::Submission(_) => Some(format!(
+                VideoSourceEnum::Submission(_) if submission_collection_aggregated => Some(format!(
                     "https://space.bilibili.com/{}/lists",
                     final_video_model.upper_id
                 )),
@@ -5860,7 +5874,7 @@ async fn download_video_pages(
             };
             let collection_uniqueid_override = collection_plot_link_override.clone();
             let season_lists_link_override = match video_source {
-                VideoSourceEnum::Submission(_) => {
+                VideoSourceEnum::Submission(_) if submission_collection_aggregated => {
                     let default_url = format!("https://space.bilibili.com/{}/lists", final_video_model.upper_id);
                     let url = final_video_model
                         .season_id
@@ -7785,7 +7799,7 @@ async fn download_page(
         Some(1) => true, // source_type = 1 表示为番剧
         _ => false,
     };
-    let is_submission_collection_video = is_submission_ugc_collection_video(video_source, video_model);
+    let is_submission_collection_video = submission_collection_aggregation_enabled(video_source, video_model);
     let is_submission_up_seasonal_multipage = matches!(video_source, VideoSourceEnum::Submission(_))
         && !is_submission_collection_video
         && !is_single_page
@@ -8206,21 +8220,34 @@ async fn download_page(
         staging_root,
         token: token.clone(),
     }));
+    // separate 等非 up_seasonal 模式下，投稿源多P视频按本 BV 的 Season 01 + 分P pid 生成
+    // Episode NFO，不受投稿 UGC 合集归属（season_id / video.episode_number）影响。
+    let flat_submission_multipage = matches!(video_source, VideoSourceEnum::Submission(_))
+        && !is_single_page
+        && crate::config::reload_config().collection_folder_mode.as_ref() != "up_seasonal";
+    let nfo_season_override = if flat_submission_multipage {
+        Some(1)
+    } else if matches!(video_source, VideoSourceEnum::Collection(_))
+        || is_submission_collection_video
+        || is_submission_up_seasonal_multipage
+    {
+        Some(collection_season_number)
+    } else {
+        None
+    };
+    let nfo_episode_override = if flat_submission_multipage {
+        Some(page_model.pid.max(1))
+    } else {
+        collection_page_episode_number.or(submission_page_episode_number)
+    };
     let res_3_fut = Box::pin(generate_page_nfo(
         separate_status[2],
         video_model,
         &page_model_for_sidecars,
         nfo_path,
         connection,
-        if matches!(video_source, VideoSourceEnum::Collection(_))
-            || is_submission_collection_video
-            || is_submission_up_seasonal_multipage
-        {
-            Some(collection_season_number)
-        } else {
-            None
-        },
-        collection_page_episode_number.or(submission_page_episode_number),
+        nfo_season_override,
+        nfo_episode_override,
     ));
     let danmaku_config = crate::config::reload_config();
     let res_4_fut = Box::pin(fetch_page_danmaku(FetchPageDanmakuInput {
@@ -12269,16 +12296,14 @@ pub async fn generate_page_nfo(
     // 检查是否为番剧
     let is_bangumi = video_model.category == 1;
     let has_episode_context = season_number_override.is_some() || episode_number_override.is_some();
+    let is_up_seasonal = crate::config::reload_config().collection_folder_mode.as_ref() == "up_seasonal";
+    let is_sub_standalone = video_model.source_submission_id.is_some() && video_model.collection_id.is_none();
 
     let nfo = match video_model.single_page {
         Some(single_page) => {
             if single_page {
-                // Sub 源单页视频若非 up_seasonal 模式应视为普通单视频（Movie），
-                // 避免 UP主合集聚合打上 season_id 后被误判为合集视频产生 tvshow 结构。
-                let is_sub_standalone = video_model.source_submission_id.is_some()
-                    && video_model.collection_id.is_none();
-                let is_up_seasonal =
-                    crate::config::reload_config().collection_folder_mode.as_ref() == "up_seasonal";
+                // 投稿源单页视频在非 up_seasonal 模式下视作普通单视频（Movie），
+                // 避免 B 站 UGC 合集归属（season_id）让它被误判为合集分集。
                 if is_bangumi
                     || video_model.collection_id.is_some()
                     || (has_episode_context && !(is_sub_standalone && !is_up_seasonal))

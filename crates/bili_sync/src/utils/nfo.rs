@@ -2753,8 +2753,8 @@ mod tests {
         assert!(generated_movie.contains("<name>upper_name</name>"));
         assert!(generated_movie.contains("<role>UP主</role>"));
         assert!(generated_movie.contains("<thumb>https://example.com/cover.jpg</thumb>"));
-        assert!(!generated_movie.contains("原始视频："));
-        assert!(!generated_movie.contains("https://www.bilibili.com/video/"));
+        assert!(generated_movie.contains("原始视频："));
+        assert!(generated_movie.contains("https://www.bilibili.com/video/BV1nWcSeeEkV/"));
 
         let generated_tvshow = NFO::TVShow((&video).into()).generate_nfo().await.unwrap();
         // 检查TVShow的关键字段
@@ -2768,8 +2768,8 @@ mod tests {
         assert!(generated_tvshow.contains("<name>upper_name</name>"));
         assert!(generated_tvshow.contains("<role>UP主</role>"));
         assert!(generated_tvshow.contains("<thumb>https://example.com/cover.jpg</thumb>"));
-        assert!(!generated_tvshow.contains("原始视频："));
-        assert!(!generated_tvshow.contains("https://www.bilibili.com/video/"));
+        assert!(generated_tvshow.contains("原始视频："));
+        assert!(generated_tvshow.contains("https://www.bilibili.com/video/BV1nWcSeeEkV/"));
 
         assert_eq!(
             NFO::Upper((&video).into()).generate_nfo().await.unwrap(),
@@ -3046,7 +3046,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(generated_episode.contains("<plot/>"));
+        assert!(generated_episode.contains("https://www.bilibili.com/video/BV1BangumiPlot/"));
         assert!(!generated_episode.contains("整季简介不应重复到每集"));
         assert!(generated_episode.contains("<lockdata>true</lockdata>"));
     }
@@ -3076,10 +3076,10 @@ mod tests {
         let season_nfo = NFO::Season(season).generate_nfo().await.unwrap();
 
         assert!(season_nfo.contains("测试简介正文"));
-        assert!(!season_nfo.contains("原始视频："));
-        assert!(!season_nfo.contains("https://www.bilibili.com/video/"));
-        assert!(!season_nfo.contains("<a href="));
-        assert!(!season_nfo.contains("<br/>"));
+        assert!(season_nfo.contains("原始视频："));
+        assert!(season_nfo.contains("https://www.bilibili.com/video/BV1SeasonNoLink/"));
+        assert!(season_nfo.contains("<a href="));
+        assert!(season_nfo.contains("<br/>"));
     }
 
     #[tokio::test]

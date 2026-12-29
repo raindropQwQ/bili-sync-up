@@ -143,6 +143,107 @@ fn truncate_segment_bytes(segment: &str, max_bytes: usize) -> String {
     }
 }
 
+/// 把匹配到的季/集标记中的字符打散：在字母与数字之间、数字之间插入 `#`。
+///
+/// 例：`S2026` → `S#2#0#2#6`；`s0e1` → `s#0#e#1`；`Season 2026` → `Season #2#0#2#6`。
+/// `#` 不会被 Jellyfin 的 EpisodePathParser / SeasonPathParser 清理掉，可打断其正则匹配。
+fn scramble_episode_marker_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() + 8);
+    let mut prev_was_digit = false;
+    for (index, ch) in token.chars().enumerate() {
+        let is_digit = ch.is_ascii_digit();
+        let needs_separator =
+            index > 0 && (is_digit || ch.eq_ignore_ascii_case(&'x') || (ch.is_ascii_alphabetic() && prev_was_digit));
+        if needs_separator && !out.ends_with('#') {
+            out.push('#');
+        }
+        out.push(ch);
+        prev_was_digit = is_digit;
+    }
+    out
+}
+
+/// 将可能被 Jellyfin 误识别为季号/集号的内容用 `#` 打散。
+///
+/// 仅处理明确的 S/E/EP/Season/Episode/NxM 标记，不改动裸数字、日期和普通标题数字；
+/// 由程序自身生成的 `Season NN` 目录名保持原样，确保 Jellyfin 的多P/合集季目录识别不受影响。
+fn break_jellyfin_episode_markers(input: &str) -> String {
+    if regex!(r"(?i)^season[ ._\-]*\d{1,2}$").is_match(input.trim()) {
+        return input.to_string();
+    }
+
+    let mut output = input.to_string();
+
+    // 1. NxM（Jellyfin 会按季 x 集解析；季号 200..1927 / >2500 会被 Jellyfin 自身的合理性检查拒掉，无需处理）
+    let nxm = regex!(r"(?i)(\d{1,4})([xX])(\d+)");
+    output = nxm
+        .replace_all(&output, |caps: &regex::Captures| {
+            let season: u32 = caps[1].parse().unwrap_or(u32::MAX);
+            if (200..1928).contains(&season) || season > 2500 {
+                caps[0].to_string()
+            } else {
+                format!("{}{}#{}", &caps[1], &caps[2], &caps[3])
+            }
+        })
+        .into_owned();
+
+    // 2. SxxEyy / Season X Episode Y 组合标记（Jellyfin Kodi / 关键字组合表达式）
+    let combined = regex!(
+        r"(?i)((?:season|sæson|saison|staffel|series|stagione|säsong|seizoen|seasong|sezon|sezona|sezóna|sezonul|série|séria|serie|seria|temporada|kausi|시즌|シーズン|сезон|s)[ ._\-]*\d+[ ._\-]*(?:episode|e)[ ._\-]*\d+)"
+    );
+    output = combined
+        .replace_all(&output, |caps: &regex::Captures| {
+            scramble_episode_marker_token(&caps[1])
+        })
+        .into_owned();
+
+    // 3. 仅季号：Season 2026 / S2026（SeasonPathParser 与文件名仅季号表达式）
+    let season = regex!(
+        r"(?i)(^|[^A-Za-z0-9])((?:(?:season|sæson|saison|staffel|series|stagione|säsong|seizoen|seasong|sezon|sezona|sezóna|sezonul|série|séria|serie|seria|temporada|kausi|시즌|シーズン|сезон|s)[ ._\-]*)\d+)"
+    );
+    output = season
+        .replace_all(&output, |caps: &regex::Captures| {
+            format!("{}{}", &caps[1], scramble_episode_marker_token(&caps[2]))
+        })
+        .into_owned();
+
+    // 4. 数字在季关键字前：2026 Season / 1st Season（SeasonPathParser ProcessPre）
+    let pre_season = regex!(
+        r"(?i)(^|[^A-Za-z0-9])(\d{1,4}(?:st|nd|rd|th)?)([ ._\-]*)(season|sæson|saison|staffel|series|stagione|säsong|seizoen|seasong|sezon|sezona|sezóna|sezonul|série|séria|serie|seria|temporada|kausi|시즌|シーズン|сезон)"
+    );
+    output = pre_season
+        .replace_all(&output, |caps: &regex::Captures| {
+            format!("{}{}{}#{}", &caps[1], &caps[2], &caps[3], &caps[4])
+        })
+        .into_owned();
+
+    // 5. Episode 关键字 + 数字
+    let episode = regex!(r"(?i)(episode[ ._\-]*\d+)");
+    output = episode
+        .replace_all(&output, |caps: &regex::Captures| {
+            scramble_episode_marker_token(&caps[1])
+        })
+        .into_owned();
+
+    // 6. EP / EP_ + 数字（Jellyfin 要求前面是 . _ 空格 -，这里放宽到开头也处理，除误更稳）
+    let ep = regex!(r"(?i)(^|[._\-\s])(ep[._\-]?\d+)");
+    output = ep
+        .replace_all(&output, |caps: &regex::Captures| {
+            format!("{}{}", &caps[1], scramble_episode_marker_token(&caps[2]))
+        })
+        .into_owned();
+
+    // 7. 文件名末尾的 E+数字（Jellyfin 会在扩展名点前把 E01.mp4 当成第 1 集）
+    let end_episode = regex!(r"(?i)(e\d+)$");
+    output = end_episode
+        .replace_all(&output, |caps: &regex::Captures| {
+            scramble_episode_marker_token(&caps[1])
+        })
+        .into_owned();
+
+    output
+}
+
 /// 判断字符是否属于严格清洗要删除的类别：emoji（Extended_Pictographic 的主要区间）、
 /// 变体选择符/零宽连接符，以及颜文字常用的组合符（Mn）与间隔修饰符（Sk）的常见区间。
 fn is_strict_cleaning_char(ch: char) -> bool {
@@ -267,10 +368,13 @@ pub fn filenamify_with_options<S: AsRef<str>>(input: S, preserve_template_separa
     // 8. 只去除开头和结尾的空格
     input = input.trim().to_string();
 
-    // 8.5 严格清洗：去掉 emoji、颜文字组合符等特殊字符（默认开启，可在设置里关闭）
+    // 8.5 严格清洗：去掉 emoji、颜文字组合符等特殊字符（默认关闭，可在设置里开启）
     if strict_cleaning_enabled() {
         input = strict_clean_special_characters(&input);
     }
+
+    // 8.6 基础安全化：用 # 打散会被 Jellyfin 误识别为季号/集号的 S/E/EP/Season/NxM 标记
+    input = break_jellyfin_episode_markers(&input);
 
     // 9. 确保文件名不为空
     if input.is_empty() {
@@ -492,6 +596,29 @@ mod tests {
         assert!(capped.len() + ".mp4.tmp_video".len() <= 255);
         assert!(capped.starts_with("S339E006 - "));
         assert!(capped.contains("【一小时高效英语听力磨耳朵】"));
+    }
+
+    #[test]
+    fn test_break_jellyfin_episode_markers() {
+        assert_eq!(filenamify("S2026"), "S#2#0#2#6");
+        assert_eq!(filenamify("#S2026"), "#S#2#0#2#6");
+        assert_eq!(filenamify("s0e1"), "s#0#e#1");
+        assert_eq!(filenamify("S0E1"), "S#0#E#1");
+        assert_eq!(filenamify("S2026E01"), "S#2#0#2#6#E#0#1");
+        assert_eq!(filenamify("Season 2026"), "Season #2#0#2#6");
+        assert_eq!(filenamify("Season 2026 Episode 01"), "Season #2#0#2#6 Episode #0#1");
+        assert_eq!(filenamify("E01"), "E#0#1");
+        assert_eq!(filenamify("Show.EP01"), "Show.EP#0#1");
+        assert_eq!(filenamify("1x02"), "1x#02");
+        assert_eq!(filenamify("Title - EP01"), "Title - EP#0#1");
+        // 不应误伤：普通标题数字、模型名、原始多P/合集目录保留
+        assert_eq!(filenamify("Season 01"), "Season 01");
+        assert_eq!(filenamify("PS5"), "PS5");
+        assert_eq!(filenamify("CS2"), "CS2");
+        assert_eq!(filenamify("iOS18"), "iOS18");
+        assert_eq!(filenamify("1920x1080"), "1920x1080");
+        assert_eq!(filenamify("P01.BV1abc - 分P"), "P01.BV1abc - 分P");
+        assert_eq!(filenamify("2026-05-01 - BV1abc"), "2026-05-01 - BV1abc");
     }
 
     #[test]

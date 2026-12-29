@@ -328,7 +328,7 @@ fn default_auto_reorganize_pages() -> bool {
 }
 
 fn default_filename_strict_cleaning() -> bool {
-    true // 默认严格清洗文件名（去掉 emoji / 颜文字）
+    false // local patch: 默认关闭严格清洗，改用基础安全化 + Jellyfin 季号拆散
 }
 
 fn default_cdn_sorting() -> bool {
@@ -1255,8 +1255,8 @@ mod tests {
     }
 
     #[test]
-    fn filename_strict_cleaning_defaults_to_enabled() {
-        assert!(Config::default().filename_strict_cleaning);
+    fn filename_strict_cleaning_defaults_to_disabled() {
+        assert!(!Config::default().filename_strict_cleaning);
     }
 
     #[test]
