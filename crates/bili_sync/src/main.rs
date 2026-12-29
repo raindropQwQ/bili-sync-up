@@ -7,27 +7,41 @@ mod aria2_downloader;
 mod auth;
 mod bilibili;
 mod config;
+mod credential_store;
 mod database;
+mod db_maintenance;
+mod douyin;
+mod douyin_sign;
+mod download_progress;
 mod downloader;
 mod error;
+mod external_media;
 mod hardware;
 mod http;
 mod ingest_log;
 mod initialization;
+mod manga_download;
+mod manga_reader;
 mod task;
+mod tiktok;
+mod tiktok_impersonate;
+mod tiktok_sign;
 mod unified_downloader;
 mod utils;
 mod workflow;
 mod workflow_danmaku;
+mod youtube;
 
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 // 移除未使用的Lazy导入
 use task::{credential_refresh_scheduler, http_server, video_downloader};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use youtube::external_login_guard_scheduler;
 
 use crate::config::{init_config_with_database, ARGS, CONFIG_BUNDLE};
 use crate::database::setup_database;
@@ -36,25 +50,22 @@ use crate::utils::signal::terminate;
 use crate::utils::{file_logger, init_logger};
 use anyhow::Result;
 
-#[cfg(windows)]
-const TOKIO_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+/// Tokio worker 线程栈大小，所有平台统一。
+///
+/// 下载链路里的 async 状态机嵌套较深（分页任务 → 详情 → 下载器 → 各平台分支），
+/// debug 构建不做优化、future 状态机未压缩，单个 poll 帧可达数 MB。
+/// 此前只在 Windows 下抬栈，macOS/Linux 用默认 2 MB 会直接
+/// `thread 'tokio-rt-worker' has overflowed its stack`（HEAD 版本同样复现）。
+/// 这里不再按平台区分，避免 release/debug 与平台差异导致同类崩溃；
+/// 16 MB 只是线程虚拟地址预留，不会按需实占。
+const TOKIO_WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 fn main() -> Result<()> {
-    #[cfg(windows)]
-    {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            // Windows 下 Tokio worker 默认栈偏小，大批量下载阶段会触发 tokio-runtime-worker 栈溢出。
-            .thread_stack_size(TOKIO_WORKER_STACK_SIZE)
-            .build()?;
-        return runtime.block_on(async_main());
-    }
-
-    #[cfg(not(windows))]
-    {
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-        runtime.block_on(async_main())
-    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(TOKIO_WORKER_STACK_SIZE)
+        .build()?;
+    runtime.block_on(async_main())
 }
 
 async fn async_main() -> Result<()> {
@@ -66,6 +77,9 @@ async fn async_main() -> Result<()> {
     if let Err(e) = init_config_with_database(connection.as_ref().clone()).await {
         warn!("数据库配置系统初始化失败: {}, 继续使用TOML配置", e);
     }
+
+    // 迁移旧版外部平台凭证文件到数据库（YouTube/抖音/TikTok）
+    crate::credential_store::migrate_legacy_credentials_on_startup().await;
 
     // 启动时自动统一 upper_face 分桶目录大小写（A-Z -> a-z），避免媒体库头像匹配异常
     if let Err(e) = crate::workflow::migrate_upper_face_buckets_on_startup().await {
@@ -152,6 +166,17 @@ async fn async_main() -> Result<()> {
             Err(e) => warn!("处理恢复的弹幕刷新任务失败: {:#}", e),
         }
 
+        // 6. 处理 AI 批量重命名任务
+        match crate::task::process_ai_rename_history_tasks(connection.clone()).await {
+            Ok(count) => {
+                total_processed += count;
+                if count > 0 {
+                    info!("处理了 {} 个恢复的 AI 批量重命名任务", count);
+                }
+            }
+            Err(e) => warn!("处理恢复的 AI 批量重命名任务失败: {:#}", e),
+        }
+
         if total_processed > 0 {
             info!("恢复的任务处理完成，共处理 {} 个任务", total_processed);
         } else {
@@ -167,10 +192,32 @@ async fn async_main() -> Result<()> {
         token.clone(),
     );
     spawn_task("定时下载", video_downloader(connection), &tracker, token.clone());
+    spawn_task("日志落盘", flush_logs_periodically(), &tracker, token.clone());
+    spawn_task(
+        "外源登录状态守护",
+        external_login_guard_scheduler(),
+        &tracker,
+        token.clone(),
+    );
+    spawn_task(
+        "TikTok SDK 自动更新",
+        tiktok::tiktok_sdk_scheduler(),
+        &tracker,
+        token.clone(),
+    );
 
     tracker.close();
     handle_shutdown(tracker, token).await;
     Ok(())
+}
+
+/// 日志周期落盘：文件日志先写内存缓冲，避免服务繁忙时日志文件长时间不更新、
+/// 让用户误以为任务“卡住”；每 5 秒把缓冲内容刷到磁盘一次。
+async fn flush_logs_periodically() {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        file_logger::flush_file_logger();
+    }
 }
 
 fn spawn_task(

@@ -78,7 +78,10 @@ struct SearchData {
 
 // 一个对 reqwest::Client 的简单封装，用于 Bilibili 请求
 #[derive(Clone)]
-pub struct Client(reqwest::Client);
+pub struct Client {
+    api: reqwest::Client,
+    media: reqwest::Client,
+}
 
 impl Client {
     pub fn new() -> Self {
@@ -94,21 +97,31 @@ impl Client {
             header::REFERER,
             header::HeaderValue::from_static("https://www.bilibili.com"),
         );
-        Self(
-            reqwest::Client::builder()
-                .default_headers(headers)
-                .gzip(true)
-                .referer(false)  // 禁用自动Referer策略，使用我们自己设置的Referer头
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .expect("failed to build reqwest client"),
-        )
+        let api = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .gzip(true)
+            .referer(false) // 禁用自动Referer策略，使用我们自己设置的Referer头
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("failed to build reqwest API client");
+        // 媒体分片可能在 CDN 限速时超过 API 请求使用的 10 秒无数据超时。
+        // 仍由同一个 Client / UnifiedDownloader 链路发起，只为媒体传输使用更长的
+        // 单次读取超时，避免把正常的慢速 GoogleVideo/B站 CDN 分片误判为失败。
+        let media = reqwest::Client::builder()
+            .default_headers(headers)
+            .gzip(true)
+            .referer(false)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(90))
+            .build()
+            .expect("failed to build reqwest media client");
+        Self { api, media }
     }
 
     // a wrapper of reqwest::Client::request to add credential to the request
     pub fn request(&self, method: Method, url: &str, credential: Option<&Credential>) -> reqwest::RequestBuilder {
-        self.request_with_gaia_vtoken(method, url, credential, None)
+        self.request_with_gaia_vtoken_and_buvid3(method, url, credential, None, true)
     }
 
     // a wrapper of reqwest::Client::request to add credential and gaia_vtoken to the request
@@ -119,31 +132,26 @@ impl Client {
         credential: Option<&Credential>,
         gaia_vtoken: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let mut req = self.0.request(method, url);
+        self.request_with_gaia_vtoken_and_buvid3(method, url, credential, gaia_vtoken, true)
+    }
+
+    fn request_with_gaia_vtoken_and_buvid3(
+        &self,
+        method: Method,
+        url: &str,
+        credential: Option<&Credential>,
+        gaia_vtoken: Option<&str>,
+        include_buvid3: bool,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.api.request(method, url);
         // 如果有 credential，会将其转换成 cookie 添加到请求的 header 中
         if let Some(credential) = credential {
-            let mut cookie_parts = vec![
-                format!("SESSDATA={}", credential.sessdata),
-                format!("bili_jct={}", credential.bili_jct),
-                format!("buvid3={}", credential.buvid3),
-                format!("DedeUserID={}", credential.dedeuserid),
-                format!("ac_time_value={}", credential.ac_time_value),
-            ];
-
-            if let Some(buvid4) = &credential.buvid4 {
-                cookie_parts.push(format!("buvid4={}", buvid4));
-            }
-
-            if let Some(ckmd5) = &credential.dedeuserid_ckmd5 {
-                cookie_parts.push(format!("DedeUserID__ckMd5={}", ckmd5));
-            }
-
-            let cookie_str = cookie_parts.join("; ");
+            let cookie_str = build_cookie_header(credential, include_buvid3);
 
             // 调试日志：不要输出敏感Cookie内容（SESSDATA/bili_jct等）
             tracing::debug!(
-                "发送Cookie字段: count={}, has_buvid4={}, has_ckmd5={}, sessdata_len={}, bili_jct_len={}, buvid3_len={}, dedeuserid_len={}, ac_time_value_len={}",
-                cookie_parts.len(),
+                "发送Cookie字段: include_buvid3={}, has_buvid4={}, has_ckmd5={}, sessdata_len={}, bili_jct_len={}, buvid3_len={}, dedeuserid_len={}, ac_time_value_len={}",
+                include_buvid3,
                 credential.buvid4.is_some(),
                 credential.dedeuserid_ckmd5.is_some(),
                 credential.sessdata.len(),
@@ -164,6 +172,67 @@ impl Client {
 
         req
     }
+
+    /// 下载媒体文件时使用。它和 API 请求共享默认请求头与代理环境，但允许 CDN
+    /// 在限速或分片调度时出现更长的无数据间隔。
+    pub fn media_request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
+        self.media.request(method, url)
+    }
+
+    /// 克隆 API 客户端，并为媒体请求单独创建指定代理的客户端。
+    /// 该代理不会影响 B 站 API、抖音请求或其他共享下载任务。
+    pub fn with_media_proxy(&self, proxy: &str) -> Result<Self> {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::USER_AGENT,
+            header::HeaderValue::from_static(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+            ),
+        );
+        headers.insert(
+            header::REFERER,
+            header::HeaderValue::from_static("https://www.youtube.com/"),
+        );
+        let configured_proxy = reqwest::Proxy::all(proxy).context("无效的 YouTube 代理地址")?;
+        let media = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(configured_proxy)
+            .default_headers(headers)
+            .gzip(true)
+            .referer(false)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(90))
+            .build()
+            .context("创建 YouTube 代理媒体客户端失败")?;
+        Ok(Self {
+            api: self.api.clone(),
+            media,
+        })
+    }
+}
+
+fn build_cookie_header(credential: &Credential, include_buvid3: bool) -> String {
+    let mut cookie_parts = vec![
+        format!("SESSDATA={}", credential.sessdata),
+        format!("bili_jct={}", credential.bili_jct),
+    ];
+
+    if include_buvid3 {
+        cookie_parts.push(format!("buvid3={}", credential.buvid3));
+    }
+
+    cookie_parts.push(format!("DedeUserID={}", credential.dedeuserid));
+    cookie_parts.push(format!("ac_time_value={}", credential.ac_time_value));
+
+    if let Some(buvid4) = &credential.buvid4 {
+        cookie_parts.push(format!("buvid4={}", buvid4));
+    }
+
+    if let Some(ckmd5) = &credential.dedeuserid_ckmd5 {
+        cookie_parts.push(format!("DedeUserID__ckMd5={}", ckmd5));
+    }
+
+    cookie_parts.join("; ")
 }
 
 // clippy 建议实现 Default trait
@@ -174,11 +243,7 @@ impl Default for Client {
 }
 
 fn response_body_preview(text: &str) -> String {
-    text.chars()
-        .take(200)
-        .collect::<String>()
-        .replace('\r', " ")
-        .replace('\n', " ")
+    text.chars().take(200).collect::<String>().replace(['\r', '\n'], " ")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -307,6 +372,23 @@ impl BiliClient {
         let gaia_vtoken = self.get_gaia_vtoken();
         self.client
             .request_with_gaia_vtoken(method, url, credential.as_deref(), gaia_vtoken.as_deref())
+    }
+
+    /// 获取播放地址时使用不带 buvid3 的登录凭据。
+    pub async fn playurl_request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
+        if let Some(limiter) = &self.limiter {
+            limiter.acquire_one().await;
+        }
+        let config = crate::config::reload_config();
+        let credential = config.credential.load();
+        let gaia_vtoken = self.get_gaia_vtoken();
+        self.client.request_with_gaia_vtoken_and_buvid3(
+            method,
+            url,
+            credential.as_deref(),
+            gaia_vtoken.as_deref(),
+            false,
+        )
     }
 
     /// 获取一个不附带登录凭证的公开请求
@@ -449,12 +531,12 @@ impl BiliClient {
         page_size: u32,
     ) -> Result<SearchResponseWrapper> {
         match self.search_via_legacy_type(keyword, search_type, page, page_size).await {
-            Ok(wrapper) => return Ok(wrapper),
+            Ok(wrapper) => Ok(wrapper),
             Err(err) => {
                 warn!("旧搜索接口失败，回退 WBI 搜索接口: {:#}", err);
                 let legacy_error = err;
                 match self.search_via_wbi_type(keyword, search_type, page, page_size).await {
-                    Ok(wrapper) => return Ok(wrapper),
+                    Ok(wrapper) => Ok(wrapper),
                     Err(err) => {
                         warn!("WBI 搜索接口失败，最后回退 all/v2 搜索接口: {:#}", err);
                         return self
@@ -1383,6 +1465,7 @@ impl BiliClient {
             let video_info = crate::api::response::SubmissionVideoInfo {
                 bvid: video_item["bvid"].as_str().unwrap_or("").to_string(),
                 title: video_item["title"].as_str().unwrap_or("").to_string(),
+                author: None,
                 cover: video_item["pic"].as_str().unwrap_or("").to_string(),
                 pubtime,
                 duration: video_item["length"]
@@ -1433,5 +1516,57 @@ impl BiliClient {
         let config = crate::config::reload_config();
         let credential = config.credential.load();
         credential.as_ref().map(|cred| cred.bili_jct.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credential() -> Credential {
+        Credential {
+            sessdata: "sessdata".to_string(),
+            bili_jct: "bili_jct".to_string(),
+            buvid3: "buvid3-value".to_string(),
+            dedeuserid: "123".to_string(),
+            ac_time_value: "refresh".to_string(),
+            buvid4: Some("buvid4-value".to_string()),
+            dedeuserid_ckmd5: Some("ckmd5".to_string()),
+        }
+    }
+
+    #[test]
+    fn cookie_header_can_omit_buvid3_for_playurl_only() {
+        let credential = credential();
+
+        let with_buvid3 = build_cookie_header(&credential, true);
+        assert!(with_buvid3.contains("; buvid3=buvid3-value"));
+        assert!(with_buvid3.contains("; buvid4=buvid4-value"));
+
+        let without_buvid3 = build_cookie_header(&credential, false);
+        assert!(!without_buvid3.contains("buvid3="));
+        assert!(without_buvid3.contains("; buvid4=buvid4-value"));
+        assert!(without_buvid3.starts_with("SESSDATA=sessdata;"));
+        assert!(without_buvid3.contains("; DedeUserID=123"));
+    }
+
+    #[test]
+    fn playurl_request_header_omits_buvid3() {
+        let client = Client::new();
+        let credential = credential();
+        let request = client
+            .request_with_gaia_vtoken_and_buvid3(
+                Method::GET,
+                "https://api.bilibili.com/x/player/wbi/playurl",
+                Some(&credential),
+                None,
+                false,
+            )
+            .build()
+            .expect("request should build");
+        let cookie = request.headers().get(header::COOKIE).unwrap().to_str().unwrap();
+
+        assert!(!cookie.contains("buvid3="));
+        assert!(cookie.contains("buvid4=buvid4-value"));
     }
 }

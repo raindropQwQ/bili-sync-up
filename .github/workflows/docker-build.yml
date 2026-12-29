@@ -11,6 +11,8 @@ run-name: >-
       || format('镜像构建 / {0}', github.ref_name) }}
 
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       custom_tags:
@@ -330,6 +332,15 @@ jobs:
             exit 1
           fi
 
+          # 由 v* tag 触发时，额外打上与 Release 同名的版本号标签（如 v3.1.4.1），
+          # 便于 NAS 用户把容器固定到某个版本、新版本出问题时直接回滚。
+          # 注意：metadata-action 的 type=semver 不认四段版本号（3.1.4.1），
+          # 所以这里直接用 GITHUB_REF_NAME。
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            dockerhub_tags="${dockerhub_tags:+$dockerhub_tags,}${{ env.IMAGE_NAME }}:${GITHUB_REF_NAME}"
+            cnb_tags="${cnb_tags:+$cnb_tags,}docker.cnb.cool/${{ env.CNB_IMAGE_NAME }}:${GITHUB_REF_NAME}"
+          fi
+
           echo "dockerhub_tags=$dockerhub_tags" >> "$GITHUB_OUTPUT"
           echo "cnb_tags=$cnb_tags" >> "$GITHUB_OUTPUT"
 
@@ -387,6 +398,12 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # CNB.Cool 的 registry 不接受 OCI artifact manifest：buildx 默认附加的
+          # provenance（以及 SBOM）会以 artifact manifest 形式推送，被对方拒绝：
+          # `artifact type "UNKNOWN" is not allowed to be pushed to a "docker" registry`。
+          # 这里显式关掉，只推普通的多架构镜像清单（Docker Hub / CNB.Cool 都能接受）。
+          provenance: false
+          sbom: false
           build-args: |
             BUILDKIT_INLINE_CACHE=1
             BILI_SYNC_RELEASE_CHANNEL=${{ needs.prepare_release.outputs.release_channel }}

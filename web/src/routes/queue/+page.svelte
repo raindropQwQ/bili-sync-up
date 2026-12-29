@@ -18,10 +18,11 @@
 		Clock,
 		CheckCircle,
 		AlertCircle,
+		WandSparkles,
 		X
 	} from '@lucide/svelte';
 	import api from '$lib/api';
-	import type { QueueStatusResponse } from '$lib/types';
+	import type { QueueStatusResponse, YouTubeQueueStatusResponse, YouTubeVideo } from '$lib/types';
 	import { setBreadcrumb } from '$lib/stores/breadcrumb';
 	import { runRequest } from '$lib/utils/request.js';
 	import { formatTimestampOrFallback } from '$lib/utils/timezone';
@@ -29,8 +30,11 @@
 	import { createManagedEventSource } from '$lib/utils/live-event-source';
 	import SectionHeader from '$lib/components/section-header.svelte';
 	import { toast } from 'svelte-sonner';
+	import YoutubeIcon from '@lucide/svelte/icons/youtube';
 
 	let queueStatus: QueueStatusResponse | null = null;
+	let youtubeQueue: YouTubeQueueStatusResponse | null = null;
+	let retryingYoutubeVideo: number | null = null;
 	let loading = true;
 	let error: string | null = null;
 	const queueStream = createManagedEventSource();
@@ -41,6 +45,14 @@
 		{ label: '首页', href: '/' },
 		{ label: '任务队列', href: '/queue' }
 	]);
+
+	// 兼容老后端：没有 ai_rename_queue 字段时补一个空队列，避免页面渲染时读 undefined
+	function normalizeQueueStatus(status: QueueStatusResponse): QueueStatusResponse {
+		return {
+			...status,
+			ai_rename_queue: status.ai_rename_queue ?? { length: 0, is_processing: false, tasks: [] }
+		};
+	}
 
 	// 获取队列状态
 	async function fetchQueueStatus() {
@@ -55,7 +67,12 @@
 		});
 		if (!response) return;
 
-		queueStatus = response.data;
+		queueStatus = normalizeQueueStatus(response.data);
+		try {
+			youtubeQueue = (await api.getYouTubeQueueStatus()).data;
+		} catch (youtubeError) {
+			console.warn('加载 YouTube 下载队列失败:', youtubeError);
+		}
 		error = null;
 	}
 
@@ -73,7 +90,7 @@
 			handlers: {
 				queue: (event) => {
 					try {
-						queueStatus = JSON.parse(event.data) as QueueStatusResponse;
+						queueStatus = normalizeQueueStatus(JSON.parse(event.data) as QueueStatusResponse);
 						error = null;
 						loading = false;
 					} catch (err) {
@@ -104,7 +121,8 @@
 			add_video_source: '添加视频源',
 			update_config: '更新配置',
 			reload_config: '重载配置',
-			refresh_danmaku: '刷新弹幕'
+			refresh_danmaku: '刷新弹幕',
+			ai_rename_history: 'AI 批量重命名'
 		};
 		return typeMap[taskType] || taskType;
 	}
@@ -118,7 +136,8 @@
 			add_video_source: Plus,
 			update_config: Settings,
 			reload_config: RefreshCw,
-			refresh_danmaku: RefreshCw
+			refresh_danmaku: RefreshCw,
+			ai_rename_history: WandSparkles
 		};
 		return iconMap[taskType] || ListTodo;
 	}
@@ -141,7 +160,8 @@
 				description: response.data.message
 			});
 		} finally {
-			const { [taskId]: _removed, ...rest } = cancellingTaskIds;
+			const rest = { ...cancellingTaskIds };
+			delete rest[taskId];
 			cancellingTaskIds = rest;
 		}
 	}
@@ -161,6 +181,33 @@
 		if (isProcessing) return '处理中';
 		if (hasItems) return '等待中';
 		return '空闲';
+	}
+
+	function youtubeStatusLabel(video: YouTubeVideo) {
+		if (video.download_status === 'pending')
+			return video.retry_count > 0 ? `等待重试 ${video.retry_count}/4` : '等待下载';
+		if (video.download_status === 'downloading') return '下载中';
+		if (video.download_status === 'skipped') return '已跳过（未达最低分辨率）';
+		if (video.download_status === 'unavailable') return '作品已删除';
+		if (video.download_status === 'completed') {
+			if (video.error_message?.includes('最低分辨率')) return '已跳过（未达最低分辨率）';
+			return video.error_message ? '媒体完成/附属项异常' : '已完成';
+		}
+		return `失败 ${video.retry_count}/4`;
+	}
+	async function retryYoutubeVideo(video: YouTubeVideo) {
+		retryingYoutubeVideo = video.id;
+		try {
+			await api.retryYouTubeVideo(video.id);
+			toast.success('YouTube 任务已重新加入下载队列');
+			await fetchQueueStatus();
+		} catch (retryError) {
+			toast.error('重试失败', {
+				description: retryError instanceof Error ? retryError.message : String(retryError)
+			});
+		} finally {
+			retryingYoutubeVideo = null;
+		}
 	}
 
 	onMount(() => {
@@ -228,6 +275,25 @@
 						{queueStatus.is_scanning ? '正在扫描视频源' : '等待下次扫描'}
 					</p>
 				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader class="flex flex-row items-center justify-between space-y-0 pb-2">
+					<CardTitle class="text-sm font-medium">YouTube 下载队列</CardTitle>
+					<YoutubeIcon class="h-4 w-4 text-red-600" />
+				</CardHeader>
+				<CardContent
+					><div class="text-2xl font-bold">
+						{(youtubeQueue?.pending ?? 0) +
+							(youtubeQueue?.downloading ?? 0) +
+							(youtubeQueue?.failed ?? 0) +
+							(youtubeQueue?.skipped ?? 0)}
+					</div>
+					<p class="text-muted-foreground text-xs">
+						等待 {youtubeQueue?.pending ?? 0} · 下载中 {youtubeQueue?.downloading ?? 0} · 失败 {youtubeQueue?.failed ??
+							0} · 跳过 {youtubeQueue?.skipped ?? 0}
+					</p></CardContent
+				>
 			</Card>
 
 			<Card>
@@ -346,7 +412,70 @@
 					</div>
 				</CardContent>
 			</Card>
+
+			<Card>
+				<CardHeader class="flex flex-row items-center justify-between space-y-0 pb-2">
+					<CardTitle class="text-sm font-medium">AI 重命名队列</CardTitle>
+					<WandSparkles class="text-muted-foreground h-4 w-4" />
+				</CardHeader>
+				<CardContent>
+					<div class="text-2xl font-bold">{queueStatus.ai_rename_queue.length}</div>
+					<div class="flex items-center gap-2">
+						<Badge
+							variant={getQueueStatusVariant(
+								queueStatus.ai_rename_queue.is_processing,
+								queueStatus.ai_rename_queue.length > 0
+							)}
+						>
+							{getQueueStatusText(
+								queueStatus.ai_rename_queue.is_processing,
+								queueStatus.ai_rename_queue.length > 0
+							)}
+						</Badge>
+					</div>
+				</CardContent>
+			</Card>
 		</div>
+
+		<Card class="mb-6">
+			<CardHeader
+				><CardTitle class="flex items-center gap-2"
+					><YoutubeIcon class="h-5 w-5 text-red-600" />YouTube 下载任务</CardTitle
+				><CardDescription>与现有下载器共用调度；失败任务可直接重试。</CardDescription></CardHeader
+			>
+			<CardContent
+				>{#if !youtubeQueue || youtubeQueue.tasks.length === 0}<p
+						class="text-muted-foreground text-sm"
+					>
+						暂无等待、下载中、跳过或失败的 YouTube 任务。
+					</p>{:else}<div class="space-y-2">
+						{#each youtubeQueue.tasks as task (task.id)}<div
+								class="flex flex-col gap-2 rounded-lg border p-3 sm:flex-row sm:items-center"
+							>
+								<div class="min-w-0 flex-1">
+									<p class="truncate text-sm font-medium">{task.title}</p>
+									<p class="text-muted-foreground truncate text-xs">
+										{task.uploader || task.youtube_id}{#if task.error_message}
+											· {task.error_message}{/if}
+									</p>
+								</div>
+								<Badge
+									variant={task.download_status === 'failed'
+										? 'destructive'
+										: task.download_status === 'downloading' || task.download_status === 'skipped'
+											? 'secondary'
+											: 'outline'}>{youtubeStatusLabel(task)}</Badge
+								>{#if task.download_status === 'failed'}<Button
+										size="sm"
+										variant="outline"
+										disabled={retryingYoutubeVideo === task.id}
+										onclick={() => retryYoutubeVideo(task)}
+										><RefreshCw class="mr-1 h-3.5 w-3.5" />重试</Button
+									>{/if}
+							</div>{/each}
+					</div>{/if}</CardContent
+			>
+		</Card>
 
 		<!-- 队列详情 -->
 		<div class="grid gap-6 lg:grid-cols-3">
@@ -570,6 +699,63 @@
 					</CardContent>
 				</Card>
 
+				<!-- AI 重命名队列 -->
+				<Card>
+					<CardHeader>
+						<CardTitle class="flex items-center gap-2">
+							<WandSparkles class="h-5 w-5" />
+							AI 重命名队列
+							{#if queueStatus.ai_rename_queue.is_processing}
+								<Badge variant="destructive">处理中</Badge>
+							{/if}
+						</CardTitle>
+						<CardDescription>等待执行的 AI 批量重命名历史文件任务</CardDescription>
+					</CardHeader>
+					<CardContent>
+						{#if queueStatus.ai_rename_queue.tasks.length === 0}
+							<div class="text-muted-foreground flex items-center justify-center py-8">
+								<div class="text-center">
+									<CheckCircle class="mx-auto mb-3 h-12 w-12 opacity-50" />
+									<p>队列为空</p>
+								</div>
+							</div>
+						{:else}
+							<div class="space-y-3">
+								{#each queueStatus.ai_rename_queue.tasks as task (task.task_id)}
+									<div class="bg-muted/50 flex items-center justify-between rounded-lg p-3">
+										<div class="flex items-center gap-3">
+											<svelte:component
+												this={getTaskTypeIcon(task.task_type)}
+												class="text-muted-foreground h-4 w-4"
+											/>
+											<div>
+												<p class="text-sm font-medium">
+													{task.description || getTaskTypeName(task.task_type)}
+												</p>
+												<p class="text-muted-foreground text-xs">ID: {task.task_id}</p>
+											</div>
+										</div>
+										<div class="flex items-center gap-2">
+											<p class="text-muted-foreground text-xs">{formatTime(task.created_at)}</p>
+											<Button
+												variant="outline"
+												size="sm"
+												class="h-7 px-2 text-xs"
+												data-glossary-term="取消任务"
+												disabled={isCancelling(task.task_id)}
+												onclick={() => handleCancelTask(task.task_id)}
+											>
+												<X class="mr-1 h-3.5 w-3.5" />
+												{isCancelling(task.task_id) ? '取消中' : '取消'}
+											</Button>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+					</CardContent>
+				</Card>
+
 				<!-- 配置队列 -->
 				<Card>
 					<CardHeader>
@@ -736,6 +922,16 @@
 							</div>
 						</div>
 
+						<div class="flex items-start gap-3 rounded-lg bg-violet-50 p-3 dark:bg-violet-950/20">
+							<WandSparkles class="mt-0.5 h-4 w-4 text-violet-600" />
+							<div>
+								<p class="font-medium text-violet-900 dark:text-violet-100">AI 重命名队列</p>
+								<p class="text-xs text-violet-700 dark:text-violet-300">
+									处理视频源的 AI 批量重命名历史文件任务
+								</p>
+							</div>
+						</div>
+
 						<!-- 状态说明 -->
 						<div>
 							<h4 class="mb-3 flex items-center gap-2 font-medium">
@@ -818,6 +1014,7 @@
 							<li>• <strong>add_video_source:</strong> 添加视频源</li>
 							<li>• <strong>update_config:</strong> 更新系统配置</li>
 							<li>• <strong>reload_config:</strong> 重载配置文件</li>
+							<li>• <strong>ai_rename_history:</strong> AI 批量重命名</li>
 						</ul>
 					</div>
 					<div>

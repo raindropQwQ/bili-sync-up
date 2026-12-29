@@ -8,6 +8,7 @@
 	import { Switch } from '$lib/components/ui/switch';
 	import { CustomSelect } from '$lib/components/ui/select';
 	import * as AlertDialog from '$lib/components/ui/alert-dialog';
+	import * as Tabs from '$lib/components/ui/tabs';
 	import { setBreadcrumb } from '$lib/stores/breadcrumb';
 	import { toast } from 'svelte-sonner';
 	import api from '$lib/api';
@@ -33,7 +34,8 @@
 		VideoCodec,
 		VideoQuality,
 		VideoSource,
-		VideoSourcesResponse
+		VideoSourcesResponse,
+		YouTubeSource
 	} from '$lib/types';
 
 	// 图标导入
@@ -49,7 +51,9 @@
 	import MusicIcon from '@lucide/svelte/icons/music';
 	import FileAudioIcon from '@lucide/svelte/icons/file-audio';
 	import FolderSyncIcon from '@lucide/svelte/icons/folder-sync';
+	import ImageIcon from '@lucide/svelte/icons/image';
 	import ListTreeIcon from '@lucide/svelte/icons/list-tree';
+	import LayersIcon from '@lucide/svelte/icons/layers';
 	import MessageSquareTextIcon from '@lucide/svelte/icons/message-square-text';
 	import SubtitlesIcon from '@lucide/svelte/icons/subtitles';
 	import LanguagesIcon from '@lucide/svelte/icons/languages';
@@ -58,7 +62,10 @@
 	import SparklesIcon from '@lucide/svelte/icons/sparkles';
 	import HistoryIcon from '@lucide/svelte/icons/history';
 	import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal';
+	import HeartIcon from '@lucide/svelte/icons/heart';
+	import UserIcon from '@lucide/svelte/icons/user';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/stores';
 	import { resolve } from '$app/paths';
 	import { formatCompactTimestampOrFallback } from '$lib/utils/timezone';
 	import { buildAuthenticatedStreamUrl } from '$lib/utils/live-stream';
@@ -68,6 +75,7 @@
 	const DEFAULT_AI_SUBTITLE_LANGUAGE = 'zh-CN';
 	const AI_SUBTITLE_LANGUAGE_OPTIONS = [
 		{ value: 'zh-CN', label: '中文' },
+		{ value: 'zh-CN+en', label: '中文 + 英语（双语）' },
 		{ value: 'en-US', label: '英语' },
 		{ value: 'ja-JP', label: '日语' },
 		{ value: 'ko-KR', label: '韩语' }
@@ -102,12 +110,111 @@
 		no_dolby_video: false,
 		no_dolby_audio: false,
 		no_hdr: false,
-		no_hires: false
+		no_hires: false,
+		prefer_douyin_original: true
 	};
+	const YOUTUBE_SOURCE_SECTIONS = {
+		YOUTUBE_SUBSCRIPTIONS: {
+			type: 'youtube',
+			youtubeSourceType: 'subscriptions',
+			title: '订阅动态',
+			icon: ActivityIcon
+		},
+		YOUTUBE_CHANNEL: {
+			type: 'youtube',
+			youtubeSourceType: 'channel',
+			title: '频道投稿',
+			icon: UserIcon
+		},
+		YOUTUBE_PLAYLIST: {
+			type: 'youtube',
+			youtubeSourceType: 'playlist',
+			title: '播放列表 / 收藏',
+			icon: ListTreeIcon
+		},
+		YOUTUBE_LIKED: {
+			type: 'youtube',
+			youtubeSourceType: 'liked',
+			title: '喜欢的视频',
+			icon: HeartIcon
+		},
+		YOUTUBE_WATCH_LATER: {
+			type: 'youtube',
+			youtubeSourceType: 'watch_later',
+			title: '稍后再看',
+			icon: HistoryIcon
+		}
+	} as const;
+	const TIKTOK_SOURCE_SECTIONS = {
+		TIKTOK_AUTHOR: {
+			type: 'tiktok',
+			youtubeSourceType: 'tiktok',
+			title: 'TikTok 作者',
+			icon: UserIcon
+		},
+		TIKTOK_FAVORITE: {
+			type: 'tiktok',
+			youtubeSourceType: 'tiktok_favorite',
+			title: '我的喜欢',
+			icon: HeartIcon
+		},
+		TIKTOK_COLLECTION: {
+			type: 'tiktok',
+			youtubeSourceType: 'tiktok_collection',
+			title: '收藏夹',
+			icon: ListTreeIcon
+		}
+	} as const;
+	const DOUYIN_SOURCE_SECTIONS = {
+		DOUYIN_AUTHOR: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin',
+			title: '作者投稿',
+			icon: UserIcon
+		},
+		DOUYIN_MIX: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin_mix',
+			title: '合集',
+			icon: LayersIcon
+		},
+		DOUYIN_LIKED: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin_liked',
+			title: '我的喜欢',
+			icon: HeartIcon
+		},
+		DOUYIN_COLLECTION: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin_collection',
+			title: '收藏夹',
+			icon: ListTreeIcon
+		},
+		DOUYIN_WATCH_LATER: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin_watch_later',
+			title: '稍后再看',
+			icon: HistoryIcon
+		},
+		DOUYIN_THEATER: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin_theater',
+			title: '放映厅',
+			icon: ListVideoIcon
+		},
+		DOUYIN_SERIES: {
+			type: 'douyin',
+			youtubeSourceType: 'douyin_series',
+			title: '短剧',
+			icon: ListTreeIcon
+		}
+	} as const;
 
 	let loading = false;
+	let platformTab: 'youtube' | 'douyin' | 'tiktok' | 'bilibili' = 'bilibili';
 	let bulkUpdating = false;
 	const videoSourcesStream = createManagedEventSource();
+	let youtubeRefreshTimer: ReturnType<typeof setInterval> | null = null;
 	const queuedDeleteNoticeMap = new SvelteMap<
 		string,
 		{ sourceType: VideoSourceType; sourceId: number; sourceName: string }
@@ -167,7 +274,10 @@
 		id: 0,
 		name: ''
 	};
-	let filterOptionDraft: FilterOption = { ...DEFAULT_FILTER_OPTION, codecs: [...DEFAULT_FILTER_OPTION.codecs] };
+	let filterOptionDraft: FilterOption = {
+		...DEFAULT_FILTER_OPTION,
+		codecs: [...DEFAULT_FILTER_OPTION.codecs]
+	};
 	let filterOptionInheritGlobal = true;
 	let filterOptionSaving = false;
 
@@ -239,11 +349,73 @@
 		return 'border-red-200 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/20 dark:text-red-300';
 	}
 
-	async function loadVideoSources() {
-		const response = await runRequest(() => api.getVideoSources(), {
-			setLoading: (value) => (loading = value),
-			context: '加载视频源失败'
-		});
+	function youtubeSourceToVideoSource(source: YouTubeSource): VideoSource {
+		return {
+			id: source.id,
+			name: source.name,
+			enabled: source.enabled,
+			path: source.path,
+			url: source.url,
+			source_type: source.source_type,
+			last_scan_at: source.last_scan_at,
+			latest_row_at: source.last_scan_at,
+			pending_count: source.pending_count,
+			completed_count: source.completed_count,
+			failed_count: source.failed_count,
+			scan_deleted_videos: source.scan_deleted_videos,
+			scan_deleted_videos_once: source.scan_deleted_videos_once,
+			collection_aggregate_enabled: false,
+			filter_option: source.filter_option,
+			blacklist_keywords: source.blacklist_keywords,
+			whitelist_keywords: source.whitelist_keywords,
+			case_sensitive: source.case_sensitive,
+			min_duration_seconds: source.min_duration_seconds ?? undefined,
+			max_duration_seconds: source.max_duration_seconds ?? undefined,
+			published_after: source.published_after ?? undefined,
+			published_before: source.published_before ?? undefined,
+			audio_only: source.audio_only,
+			audio_only_m4a_only: source.audio_only_m4a_only,
+			flat_folder: source.flat_folder,
+			generate_image_post_video: source.generate_image_post_video,
+			split_chapters_after_download: false,
+			download_charge_videos: false,
+			download_danmaku: source.download_danmaku,
+			download_subtitle: source.download_subtitle,
+			download_ai_subtitle: source.download_subtitle, // 外部源无独立 AI 字幕开关，随字幕开关降级回显
+			ai_subtitle_language: source.ai_subtitle_language,
+			ai_rename: source.ai_rename,
+			ai_rename_video_prompt: source.ai_rename_video_prompt,
+			ai_rename_audio_prompt: source.ai_rename_audio_prompt,
+			ai_rename_enable_multi_page: source.ai_rename_enable_multi_page,
+			ai_rename_enable_collection: source.ai_rename_enable_collection,
+			ai_rename_enable_bangumi: source.ai_rename_enable_bangumi,
+			ai_rename_rename_parent_dir: source.ai_rename_rename_parent_dir
+		};
+	}
+
+	async function loadVideoSources(silent = false) {
+		const response = await runRequest(
+			async () => {
+				const [bilibili, youtube, douyin, tiktok] = await Promise.all([
+					api.getVideoSources(),
+					api.getYouTubeSources(),
+					api.getDouyinSources(),
+					api.getTikTokSources()
+				]);
+				return {
+					data: {
+						...bilibili.data,
+						youtube: youtube.data.map(youtubeSourceToVideoSource),
+						douyin: douyin.data.map(youtubeSourceToVideoSource),
+						tiktok: tiktok.data.map(youtubeSourceToVideoSource)
+					} satisfies VideoSourcesResponse
+				};
+			},
+			{
+				setLoading: silent ? undefined : (value) => (loading = value),
+				context: '加载视频源失败'
+			}
+		);
 		if (!response) return;
 		setVideoSources(response.data);
 	}
@@ -297,7 +469,11 @@
 					try {
 						const payload = JSON.parse(event.data) as VideoSourcesResponse;
 						notifyCompletedQueuedDeletions(payload);
-						setVideoSources(payload);
+						setVideoSources({
+							...payload,
+							youtube: $videoSourceStore?.youtube ?? [],
+							douyin: $videoSourceStore?.douyin ?? []
+						});
 					} catch (error) {
 						console.error('解析视频源实时更新失败:', error);
 					}
@@ -309,7 +485,7 @@
 		});
 	}
 
-	// 投稿源扫描策略配置（分批/自适应）
+	// B站合集/收藏夹/投稿源扫描策略配置（分批/自适应）
 	let submissionScanBatchSize = '0';
 	let submissionAdaptiveScan = false;
 	let submissionAdaptiveMaxHours = '24';
@@ -317,14 +493,71 @@
 	let submissionScanConfigSaving = false;
 	let showSubmissionScanConfigDialog = false;
 
+	// 平台监控开关：paused_scan_platforms 为空数组表示四个平台都在监控中
+	type PlatformKey = 'bilibili' | 'youtube' | 'douyin' | 'tiktok';
+	const platformScanOptions: { key: PlatformKey; label: string }[] = [
+		{ key: 'bilibili', label: 'B站' },
+		{ key: 'youtube', label: 'YouTube' },
+		{ key: 'douyin', label: '抖音' },
+		{ key: 'tiktok', label: 'TikTok' }
+	];
+	let pausedScanPlatforms: PlatformKey[] = [];
+	let platformScanSaving = false;
+
+	// 模板里必须直接依赖这个派生状态：Svelte 传统响应式模式无法追踪函数体内读取的数组，
+	// 直接调用 isPlatformPaused() 会导致保存后开关/徽标不刷新（用户表现为「关不掉」）。
+	$: platformScanStates = platformScanOptions.map((platform) => ({
+		...platform,
+		paused: pausedScanPlatforms.includes(platform.key)
+	}));
+
+	function isPlatformKey(value: string): value is PlatformKey {
+		return platformScanOptions.some((platform) => platform.key === value);
+	}
+
+	async function togglePlatformScan(key: PlatformKey, enabled: boolean) {
+		if (platformScanSaving) return;
+
+		const previous = pausedScanPlatforms;
+		const wantPaused = !enabled;
+		if (wantPaused === previous.includes(key)) {
+			// 状态已经一致（例如连续点击/页面状态过期），不用发请求
+			return;
+		}
+		const next = wantPaused
+			? [...previous.filter((platform) => platform !== key), key]
+			: previous.filter((platform) => platform !== key);
+		pausedScanPlatforms = next;
+
+		const result = await runRequest(() => api.updateConfig({ paused_scan_platforms: next }), {
+			setLoading: (value) => (platformScanSaving = value),
+			context: '保存平台监控设置失败'
+		});
+		if (!result) {
+			// 请求失败：以服务端配置为准重新同步，避免本地状态和服务端不一致
+			await loadSubmissionScanConfig();
+			return;
+		}
+		if (result.data.success) {
+			toast.success(result.data.message || '平台监控设置已保存');
+			return;
+		}
+		// 后端返回「没有提供有效的配置更新」等成功外的结果：重新拉取服务端状态
+		await loadSubmissionScanConfig();
+		if (result.data.message && result.data.message !== '没有提供有效的配置更新') {
+			toast.error('保存失败', { description: result.data.message });
+		}
+	}
+
 	async function loadSubmissionScanConfig() {
 		const response = await runRequest(() => api.getConfig(), {
 			setLoading: (value) => (submissionScanConfigLoading = value),
-			context: '加载投稿源扫描策略失败'
+			context: '加载B站源扫描策略失败'
 		});
 		if (!response) return;
 
 		const cfg = response.data;
+		pausedScanPlatforms = (cfg.paused_scan_platforms ?? []).filter(isPlatformKey);
 		submissionScanBatchSize = String(cfg.submission_scan_batch_size ?? 0);
 		submissionAdaptiveScan = Boolean(cfg.submission_adaptive_scan ?? false);
 		submissionAdaptiveMaxHours = String(cfg.submission_adaptive_max_hours ?? 24);
@@ -351,7 +584,7 @@
 					submission_adaptive_scan: submissionAdaptiveScan,
 					submission_adaptive_max_hours: maxHours
 				}),
-			{ context: '保存投稿源扫描策略失败' }
+			{ context: '保存B站源扫描策略失败' }
 		);
 		submissionScanConfigSaving = false;
 		if (!result) return;
@@ -389,7 +622,10 @@
 
 	function getAiSubtitleLanguageLabel(language?: string | null): string {
 		const normalized = normalizeAiSubtitleLanguage(language);
-		return AI_SUBTITLE_LANGUAGE_OPTIONS.find((option) => option.value === normalized)?.label ?? normalized;
+		return (
+			AI_SUBTITLE_LANGUAGE_OPTIONS.find((option) => option.value === normalized)?.label ??
+			normalized
+		);
 	}
 
 	function cloneFilterOption(option: FilterOption): FilterOption {
@@ -400,11 +636,15 @@
 	}
 
 	function normalizeVideoQuality(value: string | undefined, fallback: VideoQuality): VideoQuality {
-		return value && VALID_VIDEO_QUALITIES.has(value as VideoQuality) ? (value as VideoQuality) : fallback;
+		return value && VALID_VIDEO_QUALITIES.has(value as VideoQuality)
+			? (value as VideoQuality)
+			: fallback;
 	}
 
 	function normalizeAudioQuality(value: string | undefined, fallback: AudioQuality): AudioQuality {
-		return value && VALID_AUDIO_QUALITIES.has(value as AudioQuality) ? (value as AudioQuality) : fallback;
+		return value && VALID_AUDIO_QUALITIES.has(value as AudioQuality)
+			? (value as AudioQuality)
+			: fallback;
 	}
 
 	function normalizeVideoCodecs(values: string[] | undefined): VideoCodec[] {
@@ -436,7 +676,9 @@
 			no_dolby_video: config.no_dolby_video ?? DEFAULT_FILTER_OPTION.no_dolby_video,
 			no_dolby_audio: config.no_dolby_audio ?? DEFAULT_FILTER_OPTION.no_dolby_audio,
 			no_hdr: config.no_hdr ?? DEFAULT_FILTER_OPTION.no_hdr,
-			no_hires: config.no_hires ?? DEFAULT_FILTER_OPTION.no_hires
+			no_hires: config.no_hires ?? DEFAULT_FILTER_OPTION.no_hires,
+			prefer_douyin_original:
+				config.prefer_douyin_original ?? DEFAULT_FILTER_OPTION.prefer_douyin_original
 		};
 	}
 
@@ -878,6 +1120,35 @@
 		);
 	}
 
+	// 切换图文作品是否额外合成幻灯片 MP4
+	async function handleToggleGenerateImagePostVideo(
+		sourceType: string,
+		sourceId: number,
+		currentGenerateImagePostVideo: boolean
+	) {
+		const nextGenerateImagePostVideo = !currentGenerateImagePostVideo;
+		await updateAndApply(
+			() =>
+				api.updateVideoSourceDownloadOptions(sourceType, sourceId, {
+					generate_image_post_video: nextGenerateImagePostVideo
+				}),
+			{
+				successToast: () => ({
+					title: '设置更新成功',
+					description: nextGenerateImagePostVideo
+						? '已启用图文作品合成视频'
+						: '已关闭图文作品合成视频，后续仅保存原图与配乐'
+				}),
+				applyLocalUpdate: (data) => {
+					updateSourceInStore(sourceType, sourceId, (source) => ({
+						...source,
+						generate_image_post_video: data.generate_image_post_video ?? nextGenerateImagePostVideo
+					}));
+				}
+			}
+		);
+	}
+
 	// 切换分章下载设置
 	async function handleToggleSplitChaptersAfterDownload(
 		sourceType: string,
@@ -1014,6 +1285,9 @@
 		sourceId: number,
 		currentDownloadAiSubtitle: boolean
 	) {
+		// 外部源没有独立的 AI 字幕开关（后端表也没有该列），请求会被忽略。
+		// 提前拦截，避免弹出「设置成功」却什么都没变。
+		if (isExternalSourceType(sourceType)) return;
 		const newDownloadAiSubtitle = !currentDownloadAiSubtitle;
 		await updateAndApply(
 			() =>
@@ -1053,9 +1327,13 @@
 					description: `AI 字幕优先语言已设置为 ${getAiSubtitleLanguageLabel(nextLanguage)}`
 				}),
 				applyLocalUpdate: (data) => {
+					// 外部源响应里的 download_ai_subtitle 是由 download_subtitle 降级来的，
+					// 不能回写进 store，否则会污染（并不存在的）AI 字幕开关状态。
 					updateSourceInStore(sourceType, sourceId, (source) => ({
 						...source,
-						download_ai_subtitle: data.download_ai_subtitle,
+						download_ai_subtitle: isExternalSourceType(sourceType)
+							? (source.download_ai_subtitle ?? true)
+							: data.download_ai_subtitle,
 						ai_subtitle_language: data.ai_subtitle_language
 					}));
 				}
@@ -1366,24 +1644,69 @@
 		}
 	}
 
-	function navigateToAddSource() {
-		goto(resolve('/add-source'));
+	function isExternalSourceType(sourceType: string): sourceType is 'youtube' | 'douyin' | 'tiktok' {
+		return sourceType === 'youtube' || sourceType === 'douyin' || sourceType === 'tiktok';
+	}
+
+	function navigateToAddSource(
+		platform: 'bilibili' | 'youtube' | 'douyin' | 'tiktok' = 'bilibili'
+	) {
+		const path = resolve('/add-source');
+		goto(platform === 'bilibili' ? path : resolve(`/add-source?platform=${platform}`));
+	}
+
+	// 显式接收 tab 参数：legacy 模式下模板里的无参函数调用会被编译成 $.untrack(...)，
+	// platformTab 不会成为 #each 的依赖，切换标签后列表不会重新计算（#351 引入的坑）。
+	function computeSourceEntries(tab: 'youtube' | 'douyin' | 'tiktok' | 'bilibili') {
+		return tab === 'youtube'
+			? Object.entries(YOUTUBE_SOURCE_SECTIONS)
+			: tab === 'douyin'
+				? Object.entries(DOUYIN_SOURCE_SECTIONS)
+				: tab === 'tiktok'
+					? Object.entries(TIKTOK_SOURCE_SECTIONS)
+					: Object.entries(VIDEO_SOURCES).filter(
+							([, source]) => !isExternalSourceType(source.type)
+						);
+	}
+
+	$: platformSourceEntries = computeSourceEntries(platformTab);
+
+	function getSourcesForSection(sourceConfig: {
+		type: VideoSourceType;
+		youtubeSourceType?: YouTubeSource['source_type'];
+	}): VideoSource[] {
+		const sources = $videoSourceStore?.[sourceConfig.type] ?? [];
+		if (!isExternalSourceType(sourceConfig.type) || !sourceConfig.youtubeSourceType) return sources;
+		return sources.filter((source) => source.source_type === sourceConfig.youtubeSourceType);
 	}
 
 	onMount(() => {
+		const requestedPlatform = $page.url.searchParams.get('platform');
+		platformTab =
+			requestedPlatform === 'youtube'
+				? 'youtube'
+				: requestedPlatform === 'douyin'
+					? 'douyin'
+					: requestedPlatform === 'tiktok'
+						? 'tiktok'
+						: 'bilibili';
 		setBreadcrumb([{ label: '视频源管理' }]);
 		loadVideoSources();
 		startVideoSourcesStream();
 		loadSubmissionScanConfig();
+		youtubeRefreshTimer = setInterval(() => {
+			if (platformTab !== 'bilibili') void loadVideoSources(true);
+		}, 5000);
 	});
 
 	onDestroy(() => {
 		stopVideoSourcesStream();
+		if (youtubeRefreshTimer) clearInterval(youtubeRefreshTimer);
 	});
 </script>
 
 <svelte:head>
-	<title>视频源管理 - Bili Sync</title>
+	<title>视频源管理 - Bili Sync-up</title>
 </svelte:head>
 
 <div class="space-y-6">
@@ -1391,740 +1714,913 @@
 	<SectionHeader
 		as="h1"
 		title="视频源管理"
-		description="管理和配置您的视频源，包括收藏夹、合集、投稿和稍后再看。"
+		description="统一管理 B 站、YouTube 与抖音视频源；所有来源共用下载调度、路径模板、质量设置和并发控制。"
 		titleTooltip="管理和配置收藏夹、合集、投稿、番剧与稍后再看视频源"
 		titleClass="font-bold {isMobileQuery.current ? 'text-xl' : 'text-2xl'}"
 		descriptionClass="text-muted-foreground {isMobileQuery.current ? 'text-sm' : 'text-base'} mt-1"
 	>
 		{#snippet actions()}
-			<Button
-				onclick={navigateToAddSource}
-				class="flex items-center gap-2 {isMobileQuery.current ? 'w-full' : 'w-auto'}"
-				title="添加新的视频源"
-			>
-				<PlusIcon class="h-4 w-4" />
-				添加视频源
-			</Button>
+			{#if platformTab === 'bilibili'}
+				<Button
+					onclick={() => navigateToAddSource('bilibili')}
+					class="flex items-center gap-2 {isMobileQuery.current ? 'w-full' : 'w-auto'}"
+					title="添加新的 B 站视频源"
+				>
+					<PlusIcon class="h-4 w-4" />
+					添加 B 站视频源
+				</Button>
+			{:else if platformTab === 'youtube'}
+				<Button
+					onclick={() => navigateToAddSource('youtube')}
+					class="flex items-center gap-2 {isMobileQuery.current ? 'w-full' : 'w-auto'}"
+					title="添加新的 YouTube 视频源"
+				>
+					<PlusIcon class="h-4 w-4" />
+					添加 YouTube 视频源
+				</Button>
+			{:else if platformTab === 'douyin'}
+				<Button
+					onclick={() => navigateToAddSource('douyin')}
+					class="flex items-center gap-2 {isMobileQuery.current ? 'w-full' : 'w-auto'}"
+					title="添加新的抖音视频源"
+				>
+					<PlusIcon class="h-4 w-4" />
+					添加抖音视频源
+				</Button>
+			{:else}
+				<Button
+					onclick={() => navigateToAddSource('tiktok')}
+					class="flex items-center gap-2 {isMobileQuery.current ? 'w-full' : 'w-auto'}"
+					title="添加新的 TikTok 视频源"
+				>
+					<PlusIcon class="h-4 w-4" />
+					添加 TikTok 视频源
+				</Button>
+			{/if}
 		{/snippet}
 	</SectionHeader>
 
-	{#if loading}
-		<Loading />
-	{:else}
-		<!-- 视频源分类展示 -->
-		<div class="grid gap-6">
-			{#each Object.entries(VIDEO_SOURCES) as [sourceKey, sourceConfig] (sourceKey)}
-				{@const sources = $videoSourceStore
-					? $videoSourceStore[sourceConfig.type as VideoSourceType]
-					: []}
-				<Card>
-					<CardHeader class="cursor-pointer" onclick={() => toggleCollapse(sourceKey)}>
-						<CardTitle
-							class="flex items-center gap-2"
-							title={`展开或收起${sourceConfig.title}列表`}
-						>
-							{#if collapsedSections[sourceKey] !== false}
-								<ChevronRightIcon class="text-muted-foreground h-4 w-4" />
-							{:else}
-								<ChevronDownIcon class="text-muted-foreground h-4 w-4" />
-							{/if}
-							<sourceConfig.icon class="h-5 w-5" />
-							{sourceConfig.title}
-							<Badge variant="outline" class="ml-auto">
-								{sources?.length || 0} 个
-							</Badge>
-						</CardTitle>
-					</CardHeader>
-					{#if collapsedSections[sourceKey] === false}
-						<CardContent>
-							{#if sourceKey === 'SUBMISSION'}
-								<div class="mb-4 rounded-lg border p-4">
-									<div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-										<div class="space-y-1">
-											<div
-												class="text-sm font-semibold"
-												title="配置投稿源的分批扫描和自适应扫描策略"
-											>
-												投稿源扫描优化
-											</div>
-											<div class="text-muted-foreground text-xs">
-												分批扫描可降低单轮请求量；自适应可对长期无更新的UP自动降频，减少风控概率。
-											</div>
-											<div class="text-muted-foreground text-xs">
-												当前：每轮 {submissionScanBatchSize || '0'} 个 · 自适应 {submissionAdaptiveScan
-													? '已开启'
-													: '已关闭'}
-												· 最大间隔 {submissionAdaptiveMaxHours || '24'} 小时
-											</div>
-										</div>
+	<!-- 平台监控：按平台暂停自动扫描；paused_scan_platforms 为空表示全部监控 -->
+	<Card class="mb-6">
+		<CardHeader>
+			<CardTitle class="flex items-center gap-2">
+				<ActivityIcon class="h-5 w-5" />
+				平台监控
+			</CardTitle>
+			<p class="text-muted-foreground text-xs">
+				按平台暂停自动扫描，不影响已添加的视频源和队列中已有的任务。
+			</p>
+		</CardHeader>
+		<CardContent class="space-y-3">
+			<div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+				{#each platformScanStates as platform (platform.key)}
+					<div class="flex items-center justify-between gap-3 rounded-lg border p-3">
+						<div class="space-y-1">
+							<div class="flex items-center gap-2">
+								<span class="text-sm font-medium">{platform.label}</span>
+								<Badge variant={platform.paused ? 'secondary' : 'outline'} class="text-xs">
+									{platform.paused ? '已暂停' : '监控中'}
+								</Badge>
+							</div>
+							<div class="text-muted-foreground text-xs">
+								{platform.paused ? '自动扫描已暂停' : '自动扫描进行中'}
+							</div>
+						</div>
+						<Switch
+							checked={!platform.paused}
+							disabled={platformScanSaving}
+							onCheckedChange={(checked: boolean) => togglePlatformScan(platform.key, checked)}
+							aria-label={`${platform.label}自动监控`}
+						/>
+					</div>
+				{/each}
+			</div>
+			<p class="text-muted-foreground text-xs">
+				关闭某平台的监控后，程序不再自动扫描该平台的新内容，也不会自动下载该平台的待处理视频；重新打开后下一轮扫描自动继续。
+			</p>
+		</CardContent>
+	</Card>
 
-										<div class="flex items-center gap-2 md:justify-end">
-											<Button
-												size="sm"
-												variant="outline"
-												disabled={submissionScanConfigSaving}
-												onclick={loadSubmissionScanConfig}
-											>
-												刷新
-											</Button>
-											<Button
-												size="sm"
-												disabled={submissionScanConfigSaving}
-												onclick={openSubmissionScanConfigDialog}
-											>
-												弹窗配置
-											</Button>
-										</div>
+	<Tabs.Root bind:value={platformTab}>
+		<Tabs.List class="grid w-full max-w-xl grid-cols-4">
+			<Tabs.Trigger value="bilibili">B 站视频源</Tabs.Trigger>
+			<Tabs.Trigger value="youtube">YouTube 视频源</Tabs.Trigger>
+			<Tabs.Trigger value="douyin">抖音视频源</Tabs.Trigger>
+			<Tabs.Trigger value="tiktok">TikTok 视频源</Tabs.Trigger>
+		</Tabs.List>
+
+		<div class="mt-6">
+			{#if loading}
+				<Loading />
+			{:else}
+				{#if platformTab === 'bilibili'}
+					<Card class="mb-6">
+						<CardContent class="pt-6">
+							<div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+								<div class="space-y-1">
+									<div
+										class="text-sm font-semibold"
+										title="配置合集、收藏夹和UP主投稿源的分批扫描与自适应扫描策略"
+									>
+										B站源扫描优化
+									</div>
+									<div class="text-muted-foreground text-xs">
+										分批扫描覆盖合集、收藏夹和UP主投稿源；新源优先，其余按最久未扫描顺序轮转。自适应会对长期无更新的源逐步降频。
+									</div>
+									<div class="text-muted-foreground text-xs">
+										当前：每轮 {Number(submissionScanBatchSize) === 0
+											? '不限'
+											: submissionScanBatchSize} 个 · 自适应 {submissionAdaptiveScan
+											? '已开启'
+											: '已关闭'}
+										· 最大间隔 {submissionAdaptiveMaxHours || '24'} 小时
 									</div>
 								</div>
-							{/if}
 
-							{#if sources && sources.length > 0}
-								{@const bulkMode = bulkModeSections[sourceKey] === true}
-								{@const selectedSet = bulkSelectedIds[sourceKey] ?? new SvelteSet<number>()}
-
-								<div
-									class="mb-3 flex flex-wrap items-center gap-2 {isMobileQuery.current
-										? 'justify-between'
-										: ''}"
-								>
+								<div class="flex items-center gap-2 md:justify-end">
 									<Button
 										size="sm"
 										variant="outline"
-										disabled={bulkUpdating}
-										onclick={() => toggleBulkMode(sourceKey)}
+										disabled={submissionScanConfigSaving}
+										onclick={loadSubmissionScanConfig}
 									>
-										{bulkMode ? '退出批量' : '批量操作'}
+										刷新
 									</Button>
+									<Button
+										size="sm"
+										disabled={submissionScanConfigSaving}
+										onclick={openSubmissionScanConfigDialog}
+									>
+										弹窗配置
+									</Button>
+								</div>
+							</div>
+						</CardContent>
+					</Card>
+				{/if}
+				<div class="grid gap-6">
+					{#each platformSourceEntries as [sourceKey, sourceConfig] (sourceKey)}
+						{@const sources = getSourcesForSection(sourceConfig)}
+						<Card>
+							<CardHeader class="cursor-pointer" onclick={() => toggleCollapse(sourceKey)}>
+								<CardTitle
+									class="flex items-center gap-2"
+									title={`展开或收起${sourceConfig.title}列表`}
+								>
+									{#if collapsedSections[sourceKey] !== false}
+										<ChevronRightIcon class="text-muted-foreground h-4 w-4" />
+									{:else}
+										<ChevronDownIcon class="text-muted-foreground h-4 w-4" />
+									{/if}
+									<sourceConfig.icon class="h-5 w-5" />
+									{sourceConfig.title}
+									<Badge variant="outline" class="ml-auto">
+										{sources?.length || 0} 个
+									</Badge>
+								</CardTitle>
+							</CardHeader>
+							{#if collapsedSections[sourceKey] === false}
+								<CardContent>
+									{#if sources && sources.length > 0}
+										{@const bulkMode = bulkModeSections[sourceKey] === true}
+										{@const selectedSet = bulkSelectedIds[sourceKey] ?? new SvelteSet<number>()}
 
-									{#if bulkMode}
-										<span class="text-muted-foreground text-sm">
-											已选 {selectedSet.size} / {sources.length}
-										</span>
-
-										<div class="ml-auto flex flex-wrap items-center gap-2">
-											<SelectAllButton
-												disabled={bulkUpdating}
-												onclick={() => selectAll(sourceKey, sources)}
-												className="text-sm"
-											/>
+										<div
+											class="mb-3 flex flex-wrap items-center gap-2 {isMobileQuery.current
+												? 'justify-between'
+												: ''}"
+										>
 											<Button
 												size="sm"
 												variant="outline"
-												disabled={bulkUpdating || selectedSet.size === 0}
-												onclick={() => clearAll(sourceKey)}
+												disabled={bulkUpdating}
+												onclick={() => toggleBulkMode(sourceKey)}
 											>
-												清空
+												{bulkMode ? '退出批量' : '批量操作'}
 											</Button>
-											<Button
-												size="sm"
-												disabled={bulkUpdating || selectedSet.size === 0}
-												onclick={() => bulkSetEnabled(sourceKey, sourceConfig.type, true)}
-											>
-												批量启用
-											</Button>
-											<Button
-												size="sm"
-												variant="secondary"
-												disabled={bulkUpdating || selectedSet.size === 0}
-												onclick={() => bulkSetEnabled(sourceKey, sourceConfig.type, false)}
-											>
-												批量禁用
-											</Button>
-										</div>
-									{/if}
-								</div>
 
-								<div class="space-y-3">
-									{#each sources as source (source.id)}
-										<div
-											class="flex {isMobileQuery.current
-												? 'flex-col gap-3'
-												: 'flex-row items-center justify-between gap-3'} rounded-lg border p-3"
-										>
 											{#if bulkMode}
-												<label
-													class="flex items-center {isMobileQuery.current ? 'self-start' : ''}"
-												>
-													<input
-														type="checkbox"
-														checked={selectedSet.has(source.id)}
+												<span class="text-muted-foreground text-sm">
+													已选 {selectedSet.size} / {sources.length}
+												</span>
+
+												<div class="ml-auto flex flex-wrap items-center gap-2">
+													<SelectAllButton
 														disabled={bulkUpdating}
-														onchange={() => toggleSelect(sourceKey, source.id)}
-														class="h-4 w-4 rounded border-gray-300"
+														onclick={() => selectAll(sourceKey, sources)}
+														className="text-sm"
 													/>
-												</label>
+													<Button
+														size="sm"
+														variant="outline"
+														disabled={bulkUpdating || selectedSet.size === 0}
+														onclick={() => clearAll(sourceKey)}
+													>
+														清空
+													</Button>
+													<Button
+														size="sm"
+														disabled={bulkUpdating || selectedSet.size === 0}
+														onclick={() => bulkSetEnabled(sourceKey, sourceConfig.type, true)}
+													>
+														批量启用
+													</Button>
+													<Button
+														size="sm"
+														variant="secondary"
+														disabled={bulkUpdating || selectedSet.size === 0}
+														onclick={() => bulkSetEnabled(sourceKey, sourceConfig.type, false)}
+													>
+														批量禁用
+													</Button>
+												</div>
 											{/if}
-											<div class="min-w-0 flex-1">
+										</div>
+
+										<div class="space-y-3">
+											{#each sources as source (source.id)}
 												<div
 													class="flex {isMobileQuery.current
-														? 'flex-col gap-2'
-														: 'flex-row items-center gap-2'} mb-1"
+														? 'flex-col gap-3'
+														: 'flex-row items-center justify-between gap-3'} rounded-lg border p-3"
 												>
-													<span class="truncate font-medium">{source.name}</span>
-													<Badge
-														variant={source.enabled ? 'default' : 'secondary'}
-														class="w-fit text-xs"
-													>
-														{source.enabled ? '已启用' : '已禁用'}
-													</Badge>
-												</div>
-												<div class="text-muted-foreground truncate text-sm" title={source.path}>
-													{source.path || '未设置路径'}
-												</div>
-												<div
-													class="text-muted-foreground mt-1 flex items-center gap-2 text-xs"
-													title="该视频源当前已发现的最新一条视频发布时间。最近 7 天内为绿色，8 到 30 天为黄色，31 天及以上为红色，可用于判断这个源最近是否还有更新"
-												>
-													<span>最新视频时间：</span>
-													<Badge
-														variant="outline"
-														class={getLatestVideoTimeBadgeClass(source.latest_row_at)}
-													>
-														{formatLatestVideoTime(source.latest_row_at)}
-													</Badge>
-												</div>
-												<!-- 显示对应类型的ID -->
-												<div class="text-muted-foreground mt-1 text-xs">
-													{#if sourceConfig.type === 'favorite' && source.f_id}
-														收藏夹ID: {source.f_id}
-													{:else if sourceConfig.type === 'collection' && source.s_id}
-														合集ID: {source.s_id}
-														{#if source.m_id}
-															| UP主ID: {source.m_id}{/if}
-													{:else if sourceConfig.type === 'submission' && source.upper_id}
-														UP主ID: {source.upper_id}
-														{#if source.selected_videos}
-															{@const selectedCount = (() => {
-																try {
-																	return JSON.parse(source.selected_videos).length;
-																} catch {
-																	return 0;
-																}
-															})()}
-															{#if selectedCount > 0}
-																<span class="ml-2 text-purple-600"
-																	>| 已选 {selectedCount} 个历史投稿</span
+													{#if bulkMode}
+														<label
+															class="flex items-center {isMobileQuery.current ? 'self-start' : ''}"
+														>
+															<input
+																type="checkbox"
+																checked={selectedSet.has(source.id)}
+																disabled={bulkUpdating}
+																onchange={() => toggleSelect(sourceKey, source.id)}
+																class="h-4 w-4 rounded border-gray-300"
+															/>
+														</label>
+													{/if}
+													<div class="min-w-0 flex-1">
+														<div
+															class="flex {isMobileQuery.current
+																? 'flex-col gap-2'
+																: 'flex-row items-center gap-2'} mb-1"
+														>
+															<span class="truncate font-medium">{source.name}</span>
+															<Badge
+																variant={source.enabled ? 'default' : 'secondary'}
+																class="w-fit text-xs"
+															>
+																{source.enabled ? '已启用' : '已禁用'}
+															</Badge>
+														</div>
+														<div class="text-muted-foreground truncate text-sm" title={source.path}>
+															{source.path || '未设置路径'}
+														</div>
+														<div
+															class="text-muted-foreground mt-1 flex items-center gap-2 text-xs"
+															title="该视频源当前已发现的最新一条视频发布时间。最近 7 天内为绿色，8 到 30 天为黄色，31 天及以上为红色，可用于判断这个源最近是否还有更新"
+														>
+															<span>最新视频时间：</span>
+															<Badge
+																variant="outline"
+																class={getLatestVideoTimeBadgeClass(source.latest_row_at)}
+															>
+																{formatLatestVideoTime(source.latest_row_at)}
+															</Badge>
+														</div>
+														<!-- 显示对应类型的ID -->
+														<div class="text-muted-foreground mt-1 text-xs">
+															{#if sourceConfig.type === 'favorite' && source.f_id}
+																收藏夹ID: {source.f_id}
+															{:else if sourceConfig.type === 'collection' && source.s_id}
+																合集ID: {source.s_id}
+																{#if source.m_id}
+																	| UP主ID: {source.m_id}{/if}
+															{:else if sourceConfig.type === 'submission' && source.upper_id}
+																UP主ID: {source.upper_id}
+																{#if source.selected_videos}
+																	{@const selectedCount = (() => {
+																		try {
+																			return JSON.parse(source.selected_videos).length;
+																		} catch {
+																			return 0;
+																		}
+																	})()}
+																	{#if selectedCount > 0}
+																		<span class="ml-2 text-purple-600"
+																			>| 已选 {selectedCount} 个历史投稿</span
+																		>
+																	{/if}
+																{/if}
+															{:else if sourceConfig.type === 'bangumi' || sourceConfig.type === 'pugv'}
+																{#if source.season_id}<span class="block"
+																		>{sourceConfig.type === 'pugv' ? '课程ID' : '主季度ID'}: {source.season_id}</span
+																	>{/if}
+																{#if source.selected_seasons?.length}
+																	<span class="block"
+																		>已选季度ID: {source.selected_seasons.join(', ')}</span
+																	>
+																{/if}
+																{#if source.media_id}<span class="block"
+																		>Media ID: {source.media_id}</span
+																	>{/if}
+															{:else if sourceConfig.type === 'manga'}
+																{#if source.media_id}
+																	<span class="block">漫画ID: {source.media_id}</span>
+																{/if}
+																<span class="block">按「作品目录 + 每话一个 CBZ」落盘</span>
+															{:else if sourceConfig.type === 'watch_later'}
+																稍后再看 (无特定ID)
+															{:else if isExternalSourceType(sourceConfig.type)}
+																<span class="block">来源：{source.source_type ?? 'YouTube'}</span>
+																{#if source.url}<span class="block truncate" title={source.url}
+																		>{source.url}</span
+																	>{/if}
+																<span class="block">
+																	待下载 {source.pending_count ?? 0} · 已完成 {source.completed_count ??
+																		0} · 失败 {source.failed_count ?? 0}
+																</span>
+															{/if}
+														</div>
+														{#if source.scan_deleted_videos}
+															<div class="mt-1 text-xs text-blue-600">扫描删除视频已持续启用</div>
+														{:else if source.scan_deleted_videos_once}
+															<div class="mt-1 text-xs text-orange-600">本轮扫描删除视频已启用</div>
+														{/if}
+														{#if source.keyword_filters && source.keyword_filters.length > 0}
+															<div class="mt-1 text-xs text-purple-600">
+																已配置 {source.keyword_filters.length} 个关键词过滤器
+															</div>
+														{/if}
+														<!-- 下载选项状态显示 -->
+														<div class="mt-1 flex flex-wrap gap-2 text-xs">
+															{#if source.audio_only}
+																<span class="text-amber-600">仅音频模式</span>
+																{#if source.audio_only_m4a_only}
+																	<span class="text-amber-500">仅M4A</span>
+																{/if}
+															{/if}
+															{#if source.flat_folder}
+																<span class="text-purple-600">平铺目录</span>
+															{/if}
+															{#if (sourceConfig.type === 'douyin' || sourceConfig.type === 'tiktok') && source.generate_image_post_video === false}
+																<span class="text-sky-600">图文不生成视频</span>
+															{/if}
+															{#if source.split_chapters_after_download}
+																<span class="text-emerald-600">分章下载</span>
+															{/if}
+															{#if source.filter_option}
+																<span class="text-cyan-600">自定义码率</span>
+															{/if}
+															{#if !isExternalSourceType(sourceConfig.type) && source.download_charge_videos === false}
+																<span class="text-pink-600">充电视频下载已禁用</span>
+															{/if}
+															{#if source.use_dynamic_api}
+																<span class="text-blue-600">动态API已启用</span>
+															{/if}
+															{#if source.download_danmaku === false}
+																<span class="text-gray-500"
+																	>{sourceConfig.type === 'youtube'
+																		? '直播聊天下载已禁用'
+																		: '弹幕下载已禁用'}</span
 																>
 															{/if}
-														{/if}
-													{:else if sourceConfig.type === 'bangumi'}
-														{#if source.season_id}<span class="block"
-																>主季度ID: {source.season_id}</span
-															>{/if}
-														{#if source.selected_seasons?.length}
-															<span class="block"
-																>已选季度ID: {source.selected_seasons.join(', ')}</span
-															>
-														{/if}
-														{#if source.media_id}<span class="block"
-																>Media ID: {source.media_id}</span
-															>{/if}
-													{:else if sourceConfig.type === 'watch_later'}
-														稍后再看 (无特定ID)
-													{/if}
-												</div>
-												{#if source.scan_deleted_videos}
-													<div class="mt-1 text-xs text-blue-600">扫描删除视频已持续启用</div>
-												{:else if source.scan_deleted_videos_once}
-													<div class="mt-1 text-xs text-orange-600">本轮扫描删除视频已启用</div>
-												{/if}
-												{#if source.keyword_filters && source.keyword_filters.length > 0}
-													<div class="mt-1 text-xs text-purple-600">
-														已配置 {source.keyword_filters.length} 个关键词过滤器
+															{#if source.download_subtitle === false}
+																<span class="text-gray-500">字幕下载已禁用</span>
+															{:else if !isExternalSourceType(sourceConfig.type) && source.download_ai_subtitle === false}
+																<span class="text-gray-500">AI 字幕已禁用</span>
+															{:else}
+																<span class="text-blue-600">
+																	{isExternalSourceType(sourceConfig.type) ? '字幕' : 'AI 字幕'}
+																	{getAiSubtitleLanguageLabel(source.ai_subtitle_language)}
+																</span>
+															{/if}
+															{#if source.ai_rename}
+																<span class="text-blue-600">
+																	AI重命名已启用{#if source.ai_rename_video_prompt || source.ai_rename_audio_prompt}（自定义提示词）{/if}
+																</span>
+															{/if}
+														</div>
 													</div>
-												{/if}
-												<!-- 下载选项状态显示 -->
-												<div class="mt-1 flex flex-wrap gap-2 text-xs">
-													{#if source.audio_only}
-														<span class="text-amber-600">仅音频模式</span>
-														{#if source.audio_only_m4a_only}
-															<span class="text-amber-500">仅M4A</span>
+
+													<div class="flex flex-wrap items-center justify-end gap-1 sm:ml-4">
+														<!-- 启用/禁用 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleEnabled(
+																	sourceConfig.type,
+																	source.id,
+																	source.enabled,
+																	source.name
+																)}
+															title={source.enabled ? '禁用' : '启用'}
+															class="h-8 w-8 p-0"
+														>
+															<PowerIcon
+																class="h-4 w-4 {source.enabled
+																	? 'text-green-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 选择历史投稿（仅投稿类型显示） -->
+														{#if sourceConfig.type === 'submission'}
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleSelectSubmissionVideos(
+																		source.id,
+																		source.upper_id,
+																		source.name,
+																		source.selected_videos
+																	)}
+																title="选择历史投稿"
+																class="h-8 w-8 p-0"
+															>
+																<ListVideoIcon class="h-4 w-4 text-purple-600" />
+															</Button>
+
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleToggleDynamicApi(
+																		source.id,
+																		source.use_dynamic_api ?? false
+																	)}
+																title="只有使用动态API才能拉取到动态视频，但该接口不提供分页参数，每次请求只能拉取12条视频。这会一定程度上增加请求次数，用户可根据实际情况酌情选择，推荐仅在UP主有较多动态视频时开启。"
+																class="h-8 w-8 p-0"
+															>
+																<ActivityIcon
+																	class="h-4 w-4 {source.use_dynamic_api
+																		? 'text-blue-600'
+																		: 'text-gray-400'}"
+																/>
+															</Button>
 														{/if}
-													{/if}
-													{#if source.flat_folder}
-														<span class="text-purple-600">平铺目录</span>
-													{/if}
-													{#if source.split_chapters_after_download}
-														<span class="text-emerald-600">分章下载</span>
-													{/if}
-													{#if source.filter_option}
-														<span class="text-cyan-600">自定义码率</span>
-													{/if}
-													{#if source.download_charge_videos === false}
-														<span class="text-pink-600">充电视频下载已禁用</span>
-													{/if}
-													{#if source.use_dynamic_api}
-														<span class="text-blue-600">动态API已启用</span>
-													{/if}
-													{#if source.download_danmaku === false}
-														<span class="text-gray-500">弹幕下载已禁用</span>
-													{/if}
-													{#if source.download_subtitle === false}
-														<span class="text-gray-500">字幕下载已禁用</span>
-													{:else if source.download_ai_subtitle === false}
-														<span class="text-gray-500">AI 字幕已禁用</span>
-													{:else}
-														<span class="text-blue-600">
-															AI 字幕 {getAiSubtitleLanguageLabel(source.ai_subtitle_language)}
-														</span>
-													{/if}
-													{#if source.ai_rename}
-														<span class="text-blue-600">
-															AI重命名已启用{#if source.ai_rename_video_prompt || source.ai_rename_audio_prompt}（自定义提示词）{/if}
-														</span>
-													{/if}
+
+														{#if !isExternalSourceType(sourceConfig.type)}
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleToggleDownloadChargeVideos(
+																		sourceConfig.type,
+																		source.id,
+																		source.download_charge_videos ?? true
+																	)}
+																title={source.download_charge_videos !== false
+																	? '禁用充电视频下载'
+																	: '启用充电视频下载'}
+																class="h-8 w-8 p-0"
+															>
+																<BatteryChargingIcon
+																	class="h-4 w-4 {source.download_charge_videos !== false
+																		? 'text-pink-600'
+																		: 'text-gray-400'}"
+																/>
+															</Button>
+
+															{#if sourceConfig.type !== 'bangumi' && sourceConfig.type !== 'pugv' && sourceConfig.type !== 'manga'}
+																<Button
+																	size="sm"
+																	variant="ghost"
+																	onclick={() =>
+																		handleRetryChargeVideos(sourceConfig.type, source.id)}
+																	disabled={retryingChargeVideoSources.has(
+																		`${sourceConfig.type}:${source.id}`
+																	)}
+																	title="重试充电视频"
+																	class="h-8 w-8 p-0"
+																>
+																	<BatteryChargingIcon
+																		class="h-4 w-4 {retryingChargeVideoSources.has(
+																			`${sourceConfig.type}:${source.id}`
+																		)
+																			? 'text-gray-400'
+																			: 'text-pink-600'}"
+																	/>
+																</Button>
+															{/if}
+														{/if}
+
+														<!-- 重设路径 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleResetPath(
+																	sourceConfig.type,
+																	source.id,
+																	source.name,
+																	source.path
+																)}
+															title="重设路径"
+															class="h-8 w-8 p-0"
+														>
+															<FolderOpenIcon class="h-4 w-4 text-orange-600" />
+														</Button>
+
+														<!-- 扫描删除视频设置 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleScanDeleted(
+																	sourceConfig.type,
+																	source.id,
+																	source.scan_deleted_videos
+																)}
+															title={source.scan_deleted_videos
+																? '关闭持续扫描已删除'
+																: '持续启用扫描已删除'}
+															class="h-8 w-8 p-0"
+														>
+															<RotateCcwIcon
+																class="h-4 w-4 {source.scan_deleted_videos
+																	? 'text-blue-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleScanDeletedOnce(
+																	sourceConfig.type,
+																	source.id,
+																	source.scan_deleted_videos_once
+																)}
+															title={source.scan_deleted_videos_once
+																? '取消本轮扫描已删除'
+																: '本轮扫描已删除一次'}
+															class="h-8 w-8 p-0"
+														>
+															<HistoryIcon
+																class="h-4 w-4 {source.scan_deleted_videos_once
+																	? 'text-orange-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 源级流过滤/码率设置 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleOpenFilterOptionDialog(sourceConfig.type, source)}
+															title={source.filter_option
+																? '编辑源级码率/流过滤'
+																: '设置源级码率/流过滤'}
+															class="h-8 w-8 p-0"
+														>
+															<SlidersHorizontalIcon
+																class="h-4 w-4 {source.filter_option
+																	? 'text-cyan-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 关键词过滤 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleOpenKeywordFilter(sourceConfig.type, source.id, source.name)}
+															title="关键词过滤"
+															class="h-8 w-8 p-0"
+														>
+															<FilterIcon
+																class="h-4 w-4 {hasSourceKeywordFilters(source)
+																	? 'text-purple-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 仅下载音频 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleAudioOnly(
+																	sourceConfig.type,
+																	source.id,
+																	source.audio_only ?? false
+																)}
+															title={source.audio_only ? '禁用仅音频模式' : '启用仅音频模式'}
+															class="h-8 w-8 p-0"
+														>
+															<MusicIcon
+																class="h-4 w-4 {source.audio_only
+																	? 'text-amber-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 仅保留M4A（仅在音频模式开启时显示） -->
+														{#if source.audio_only}
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleToggleAudioOnlyM4aOnly(
+																		sourceConfig.type,
+																		source.id,
+																		source.audio_only_m4a_only ?? false
+																	)}
+																title={source.audio_only_m4a_only
+																	? '禁用仅M4A模式'
+																	: '启用仅M4A模式'}
+																class="h-8 w-8 p-0"
+															>
+																<FileAudioIcon
+																	class="h-4 w-4 {source.audio_only_m4a_only
+																		? 'text-amber-500'
+																		: 'text-gray-400'}"
+																/>
+															</Button>
+														{/if}
+
+														<!-- 平铺目录 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleFlatFolder(
+																	sourceConfig.type,
+																	source.id,
+																	source.flat_folder ?? false
+																)}
+															title={source.flat_folder ? '禁用平铺目录' : '启用平铺目录'}
+															class="h-8 w-8 p-0"
+														>
+															<FolderSyncIcon
+																class="h-4 w-4 {source.flat_folder
+																	? 'text-purple-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 图文作品合成视频 -->
+														{#if sourceConfig.type === 'douyin' || sourceConfig.type === 'tiktok'}
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleToggleGenerateImagePostVideo(
+																		sourceConfig.type,
+																		source.id,
+																		source.generate_image_post_video ?? true
+																	)}
+																title={source.generate_image_post_video === false
+																	? '启用图文作品合成视频'
+																	: '关闭图文作品合成视频（仅保存原图和配乐）'}
+																class="h-8 w-8 p-0"
+															>
+																<ImageIcon
+																	class="h-4 w-4 {source.generate_image_post_video === false
+																		? 'text-gray-400'
+																		: 'text-sky-600'}"
+																/>
+															</Button>
+														{/if}
+
+														<!-- 分章下载 -->
+														{#if !isExternalSourceType(sourceConfig.type)}
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleToggleSplitChaptersAfterDownload(
+																		sourceConfig.type,
+																		source.id,
+																		source.split_chapters_after_download ?? false
+																	)}
+																title={source.split_chapters_after_download
+																	? '禁用分章下载'
+																	: '启用分章下载'}
+																class="h-8 w-8 p-0"
+															>
+																<ListTreeIcon
+																	class="h-4 w-4 {source.split_chapters_after_download
+																		? 'text-emerald-600'
+																		: 'text-gray-400'}"
+																/>
+															</Button>
+														{/if}
+
+														<!-- 下载弹幕 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleDownloadDanmaku(
+																	sourceConfig.type,
+																	source.id,
+																	source.download_danmaku ?? true
+																)}
+															title={sourceConfig.type === 'youtube'
+																? source.download_danmaku !== false
+																	? '禁用直播聊天下载'
+																	: '启用直播聊天下载'
+																: source.download_danmaku !== false
+																	? '禁用弹幕下载'
+																	: '启用弹幕下载'}
+															class="h-8 w-8 p-0"
+														>
+															<MessageSquareTextIcon
+																class="h-4 w-4 {source.download_danmaku !== false
+																	? 'text-green-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 下载字幕 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleToggleDownloadSubtitle(
+																	sourceConfig.type,
+																	source.id,
+																	source.download_subtitle ?? true
+																)}
+															title={source.download_subtitle !== false
+																? '禁用字幕下载'
+																: '启用字幕下载'}
+															class="h-8 w-8 p-0"
+														>
+															<SubtitlesIcon
+																class="h-4 w-4 {source.download_subtitle !== false
+																	? 'text-green-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- AI 字幕 -->
+														{#if !isExternalSourceType(sourceConfig.type)}
+															<Button
+																size="sm"
+																variant="ghost"
+																onclick={() =>
+																	handleToggleDownloadAiSubtitle(
+																		sourceConfig.type,
+																		source.id,
+																		source.download_ai_subtitle ?? true
+																	)}
+																disabled={source.download_subtitle === false}
+																title={source.download_ai_subtitle !== false
+																	? '禁用 AI 字幕下载'
+																	: '启用 AI 字幕下载'}
+																class="h-8 w-8 p-0"
+															>
+																<LanguagesIcon
+																	class="h-4 w-4 {source.download_subtitle !== false &&
+																	source.download_ai_subtitle !== false
+																		? 'text-blue-600'
+																		: 'text-gray-400'}"
+																/>
+															</Button>
+														{/if}
+
+														<CustomSelect
+															value={normalizeAiSubtitleLanguage(source.ai_subtitle_language)}
+															options={AI_SUBTITLE_LANGUAGE_OPTIONS}
+															disabled={source.download_subtitle === false ||
+																(!isExternalSourceType(sourceConfig.type) &&
+																	source.download_ai_subtitle === false)}
+															title={isExternalSourceType(sourceConfig.type)
+																? `${sourceConfig.type === 'douyin' ? '抖音' : 'YouTube'} 字幕优先语言，缺失时按来源语言回退`
+																: 'AI 字幕优先语言，目标语言缺失时回退中文'}
+															class="h-8 w-[76px] rounded-md border border-gray-200 bg-white px-1 text-xs text-gray-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
+															size="sm"
+															onChange={(nextValue) =>
+																handleUpdateAiSubtitleLanguage(
+																	sourceConfig.type,
+																	source.id,
+																	String(nextValue ?? DEFAULT_AI_SUBTITLE_LANGUAGE)
+																)}
+														/>
+
+														<!-- AI重命名 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleOpenAiPromptDialog(
+																	sourceConfig.type,
+																	source.id,
+																	source.name,
+																	source.ai_rename ?? false,
+																	source.ai_rename_video_prompt ?? '',
+																	source.ai_rename_audio_prompt ?? '',
+																	source.ai_rename_enable_multi_page ?? false,
+																	source.ai_rename_enable_collection ?? false,
+																	source.ai_rename_enable_bangumi ?? false,
+																	source.ai_rename_rename_parent_dir ?? false
+																)}
+															title="AI重命名设置"
+															class="h-8 w-8 p-0"
+														>
+															<SparklesIcon
+																class="h-4 w-4 {source.ai_rename
+																	? 'text-blue-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- AI批量重命名历史 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleAiRenameHistory(
+																	sourceConfig.type,
+																	source.id,
+																	source.name,
+																	source.ai_rename_video_prompt ?? '',
+																	source.ai_rename_audio_prompt ?? '',
+																	source.ai_rename_enable_multi_page ?? false,
+																	source.ai_rename_enable_collection ?? false,
+																	source.ai_rename_enable_bangumi ?? false,
+																	source.ai_rename_rename_parent_dir ?? false
+																)}
+															title="AI批量重命名历史文件"
+															class="h-8 w-8 p-0"
+														>
+															<HistoryIcon
+																class="h-4 w-4 {source.ai_rename
+																	? 'text-cyan-600'
+																	: 'text-gray-400'}"
+															/>
+														</Button>
+
+														<!-- 删除 -->
+														<Button
+															size="sm"
+															variant="ghost"
+															onclick={() =>
+																handleDeleteSource(sourceConfig.type, source.id, source.name)}
+															title="删除"
+															class="h-8 w-8 p-0"
+														>
+															<TrashIcon class="text-destructive h-4 w-4" />
+														</Button>
+													</div>
 												</div>
-											</div>
-
-											<div class="flex flex-wrap items-center justify-end gap-1 sm:ml-4">
-												<!-- 启用/禁用 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleEnabled(
-															sourceConfig.type,
-															source.id,
-															source.enabled,
-															source.name
-														)}
-													title={source.enabled ? '禁用' : '启用'}
-													class="h-8 w-8 p-0"
-												>
-													<PowerIcon
-														class="h-4 w-4 {source.enabled ? 'text-green-600' : 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 选择历史投稿（仅投稿类型显示） -->
-												{#if sourceConfig.type === 'submission'}
-													<Button
-														size="sm"
-														variant="ghost"
-														onclick={() =>
-															handleSelectSubmissionVideos(
-																source.id,
-																source.upper_id,
-																source.name,
-																source.selected_videos
-															)}
-														title="选择历史投稿"
-														class="h-8 w-8 p-0"
-													>
-														<ListVideoIcon class="h-4 w-4 text-purple-600" />
-													</Button>
-
-													<Button
-														size="sm"
-														variant="ghost"
-														onclick={() =>
-															handleToggleDynamicApi(source.id, source.use_dynamic_api ?? false)}
-														title="只有使用动态API才能拉取到动态视频，但该接口不提供分页参数，每次请求只能拉取12条视频。这会一定程度上增加请求次数，用户可根据实际情况酌情选择，推荐仅在UP主有较多动态视频时开启。"
-														class="h-8 w-8 p-0"
-													>
-														<ActivityIcon
-															class="h-4 w-4 {source.use_dynamic_api
-																? 'text-blue-600'
-																: 'text-gray-400'}"
-														/>
-													</Button>
-												{/if}
-
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleDownloadChargeVideos(
-															sourceConfig.type,
-															source.id,
-															source.download_charge_videos ?? true
-														)}
-													title={source.download_charge_videos !== false
-														? '禁用充电视频下载'
-														: '启用充电视频下载'}
-													class="h-8 w-8 p-0"
-												>
-													<BatteryChargingIcon
-														class="h-4 w-4 {source.download_charge_videos !== false
-															? 'text-pink-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												{#if sourceConfig.type !== 'bangumi'}
-													<Button
-														size="sm"
-														variant="ghost"
-														onclick={() => handleRetryChargeVideos(sourceConfig.type, source.id)}
-														disabled={retryingChargeVideoSources.has(
-															`${sourceConfig.type}:${source.id}`
-														)}
-														title="重试充电视频"
-														class="h-8 w-8 p-0"
-													>
-														<BatteryChargingIcon
-															class="h-4 w-4 {retryingChargeVideoSources.has(
-																`${sourceConfig.type}:${source.id}`
-															)
-																? 'text-gray-400'
-																: 'text-pink-600'}"
-														/>
-													</Button>
-												{/if}
-
-												<!-- 重设路径 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleResetPath(sourceConfig.type, source.id, source.name, source.path)}
-													title="重设路径"
-													class="h-8 w-8 p-0"
-												>
-													<FolderOpenIcon class="h-4 w-4 text-orange-600" />
-												</Button>
-
-												<!-- 扫描删除视频设置 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleScanDeleted(
-															sourceConfig.type,
-															source.id,
-															source.scan_deleted_videos
-														)}
-													title={source.scan_deleted_videos
-														? '关闭持续扫描已删除'
-														: '持续启用扫描已删除'}
-													class="h-8 w-8 p-0"
-												>
-													<RotateCcwIcon
-														class="h-4 w-4 {source.scan_deleted_videos
-															? 'text-blue-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleScanDeletedOnce(
-															sourceConfig.type,
-															source.id,
-															source.scan_deleted_videos_once
-														)}
-													title={source.scan_deleted_videos_once
-														? '取消本轮扫描已删除'
-														: '本轮扫描已删除一次'}
-													class="h-8 w-8 p-0"
-												>
-													<HistoryIcon
-														class="h-4 w-4 {source.scan_deleted_videos_once
-															? 'text-orange-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 源级流过滤/码率设置 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() => handleOpenFilterOptionDialog(sourceConfig.type, source)}
-													title={source.filter_option
-														? '编辑源级码率/流过滤'
-														: '设置源级码率/流过滤'}
-													class="h-8 w-8 p-0"
-												>
-													<SlidersHorizontalIcon
-														class="h-4 w-4 {source.filter_option ? 'text-cyan-600' : 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 关键词过滤 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleOpenKeywordFilter(sourceConfig.type, source.id, source.name)}
-													title="关键词过滤"
-													class="h-8 w-8 p-0"
-												>
-													<FilterIcon
-														class="h-4 w-4 {hasSourceKeywordFilters(source)
-															? 'text-purple-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 仅下载音频 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleAudioOnly(
-															sourceConfig.type,
-															source.id,
-															source.audio_only ?? false
-														)}
-													title={source.audio_only ? '禁用仅音频模式' : '启用仅音频模式'}
-													class="h-8 w-8 p-0"
-												>
-													<MusicIcon
-														class="h-4 w-4 {source.audio_only ? 'text-amber-600' : 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 仅保留M4A（仅在音频模式开启时显示） -->
-												{#if source.audio_only}
-													<Button
-														size="sm"
-														variant="ghost"
-														onclick={() =>
-															handleToggleAudioOnlyM4aOnly(
-																sourceConfig.type,
-																source.id,
-																source.audio_only_m4a_only ?? false
-															)}
-														title={source.audio_only_m4a_only ? '禁用仅M4A模式' : '启用仅M4A模式'}
-														class="h-8 w-8 p-0"
-													>
-														<FileAudioIcon
-															class="h-4 w-4 {source.audio_only_m4a_only
-																? 'text-amber-500'
-																: 'text-gray-400'}"
-														/>
-													</Button>
-												{/if}
-
-												<!-- 平铺目录 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleFlatFolder(
-															sourceConfig.type,
-															source.id,
-															source.flat_folder ?? false
-														)}
-													title={source.flat_folder ? '禁用平铺目录' : '启用平铺目录'}
-													class="h-8 w-8 p-0"
-												>
-													<FolderSyncIcon
-														class="h-4 w-4 {source.flat_folder
-															? 'text-purple-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 分章下载 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleSplitChaptersAfterDownload(
-															sourceConfig.type,
-															source.id,
-															source.split_chapters_after_download ?? false
-														)}
-													title={source.split_chapters_after_download
-														? '禁用分章下载'
-														: '启用分章下载'}
-													class="h-8 w-8 p-0"
-												>
-													<ListTreeIcon
-														class="h-4 w-4 {source.split_chapters_after_download
-															? 'text-emerald-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 下载弹幕 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleDownloadDanmaku(
-															sourceConfig.type,
-															source.id,
-															source.download_danmaku ?? true
-														)}
-													title={source.download_danmaku !== false
-														? '禁用弹幕下载'
-														: '启用弹幕下载'}
-													class="h-8 w-8 p-0"
-												>
-													<MessageSquareTextIcon
-														class="h-4 w-4 {source.download_danmaku !== false
-															? 'text-green-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 下载字幕 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleDownloadSubtitle(
-															sourceConfig.type,
-															source.id,
-															source.download_subtitle ?? true
-														)}
-													title={source.download_subtitle !== false
-														? '禁用字幕下载'
-														: '启用字幕下载'}
-													class="h-8 w-8 p-0"
-												>
-													<SubtitlesIcon
-														class="h-4 w-4 {source.download_subtitle !== false
-															? 'text-green-600'
-														: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- AI 字幕 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleToggleDownloadAiSubtitle(
-															sourceConfig.type,
-															source.id,
-															source.download_ai_subtitle ?? true
-														)}
-													disabled={source.download_subtitle === false}
-													title={source.download_ai_subtitle !== false
-														? '禁用 AI 字幕下载'
-														: '启用 AI 字幕下载'}
-													class="h-8 w-8 p-0"
-												>
-													<LanguagesIcon
-														class="h-4 w-4 {source.download_subtitle !== false &&
-														source.download_ai_subtitle !== false
-															? 'text-blue-600'
-															: 'text-gray-400'}"
-													/>
-												</Button>
-
-												<CustomSelect
-													value={normalizeAiSubtitleLanguage(source.ai_subtitle_language)}
-													options={AI_SUBTITLE_LANGUAGE_OPTIONS}
-													disabled={source.download_subtitle === false ||
-														source.download_ai_subtitle === false}
-													title="AI 字幕优先语言，目标语言缺失时回退中文"
-													class="h-8 w-[76px] rounded-md border border-gray-200 bg-white px-1 text-xs text-gray-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
-													size="sm"
-													onChange={(nextValue) =>
-														handleUpdateAiSubtitleLanguage(
-															sourceConfig.type,
-															source.id,
-															String(nextValue ?? DEFAULT_AI_SUBTITLE_LANGUAGE)
-														)}
-												/>
-
-												<!-- AI重命名 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleOpenAiPromptDialog(
-															sourceConfig.type,
-															source.id,
-															source.name,
-															source.ai_rename ?? false,
-															source.ai_rename_video_prompt ?? '',
-															source.ai_rename_audio_prompt ?? '',
-															source.ai_rename_enable_multi_page ?? false,
-															source.ai_rename_enable_collection ?? false,
-															source.ai_rename_enable_bangumi ?? false,
-															source.ai_rename_rename_parent_dir ?? false
-														)}
-													title="AI重命名设置"
-													class="h-8 w-8 p-0"
-												>
-													<SparklesIcon
-														class="h-4 w-4 {source.ai_rename ? 'text-blue-600' : 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- AI批量重命名历史 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleAiRenameHistory(
-															sourceConfig.type,
-															source.id,
-															source.name,
-															source.ai_rename_video_prompt ?? '',
-															source.ai_rename_audio_prompt ?? '',
-															source.ai_rename_enable_multi_page ?? false,
-															source.ai_rename_enable_collection ?? false,
-															source.ai_rename_enable_bangumi ?? false,
-															source.ai_rename_rename_parent_dir ?? false
-														)}
-													title="AI批量重命名历史文件"
-													class="h-8 w-8 p-0"
-												>
-													<HistoryIcon
-														class="h-4 w-4 {source.ai_rename ? 'text-cyan-600' : 'text-gray-400'}"
-													/>
-												</Button>
-
-												<!-- 删除 -->
-												<Button
-													size="sm"
-													variant="ghost"
-													onclick={() =>
-														handleDeleteSource(sourceConfig.type, source.id, source.name)}
-													title="删除"
-													class="h-8 w-8 p-0"
-												>
-													<TrashIcon class="text-destructive h-4 w-4" />
-												</Button>
-											</div>
+											{/each}
 										</div>
-									{/each}
-								</div>
-							{:else}
-								<EmptyState
-									icon={sourceConfig.icon}
-									title={`暂无${sourceConfig.title}`}
-									description={sourceConfig.type === 'favorite'
-										? '还没有添加任何收藏夹订阅'
-										: sourceConfig.type === 'collection'
-											? '还没有添加任何合集或列表订阅'
-											: sourceConfig.type === 'submission'
-												? '还没有添加任何UP主投稿订阅'
-												: '还没有添加稍后再看订阅'}
-									class="py-8"
-								>
-									{#snippet actions()}
-										<Button size="sm" variant="outline" onclick={navigateToAddSource}>
-											<PlusIcon class="mr-2 h-4 w-4" />
-											添加{sourceConfig.title}
-										</Button>
-									{/snippet}
-								</EmptyState>
+									{:else}
+										<EmptyState
+											icon={sourceConfig.icon}
+											title={`暂无${sourceConfig.title}`}
+											description={sourceConfig.type === 'favorite'
+												? '还没有添加任何收藏夹订阅'
+												: sourceConfig.type === 'collection'
+													? '还没有添加任何合集或列表订阅'
+													: sourceConfig.type === 'submission'
+														? '还没有添加任何UP主投稿订阅'
+														: '还没有添加稍后再看订阅'}
+											class="py-8"
+										>
+											{#snippet actions()}
+												<Button
+													size="sm"
+													variant="outline"
+													onclick={() =>
+														navigateToAddSource(
+															isExternalSourceType(sourceConfig.type)
+																? sourceConfig.type
+																: 'bilibili'
+														)}
+												>
+													<PlusIcon class="mr-2 h-4 w-4" />
+													添加{sourceConfig.title}
+												</Button>
+											{/snippet}
+										</EmptyState>
+									{/if}
+								</CardContent>
 							{/if}
-						</CardContent>
-					{/if}
-				</Card>
-			{/each}
+						</Card>
+					{/each}
+				</div>
+			{/if}
 		</div>
-	{/if}
+	</Tabs.Root>
 </div>
 
-<!-- 投稿源扫描优化弹窗 -->
+<!-- B站源扫描优化弹窗 -->
 <AlertDialog.Root bind:open={showSubmissionScanConfigDialog}>
 	<AlertDialog.Content class="max-w-2xl">
 		<AlertDialog.Header>
-			<AlertDialog.Title title="配置投稿源扫描优化策略">投稿源扫描优化</AlertDialog.Title>
+			<AlertDialog.Title title="配置合集、收藏夹和UP主投稿源的扫描优化策略">
+				B站源扫描优化
+			</AlertDialog.Title>
 			<AlertDialog.Description>
-				分批扫描可降低单轮请求量；自适应会对长期无更新的UP自动降频，减少风控概率。
+				分批扫描覆盖合集、收藏夹和UP主投稿源；自适应会对长期无更新的源自动降频，减少风控概率。
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 
@@ -2138,7 +2634,9 @@
 					disabled={submissionScanConfigLoading || submissionScanConfigSaving}
 					bind:value={submissionScanBatchSize}
 				/>
-				<div class="text-muted-foreground text-xs">0 表示不限制（保持旧行为），建议 30~80。</div>
+				<div class="text-muted-foreground text-xs">
+					0 表示不限制；统计合集、收藏夹和投稿源总数。源多时建议从 20~40 开始。
+				</div>
 			</div>
 
 			<div class="flex items-center gap-3 md:pt-7">
@@ -2148,7 +2646,9 @@
 				/>
 				<div class="space-y-0.5">
 					<Label>自适应扫描频率</Label>
-					<div class="text-muted-foreground text-xs">连续无更新会逐步延长扫描间隔。</div>
+					<div class="text-muted-foreground text-xs">
+						合集、收藏夹和投稿源连续无更新时都会逐步延长扫描间隔。
+					</div>
 				</div>
 			</div>
 
@@ -2224,7 +2724,7 @@
 			</div>
 
 			{#if filterOptionInheritGlobal}
-				<div class="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+				<div class="text-muted-foreground rounded-lg border border-dashed p-4 text-sm">
 					当前将继承全局配置。如需给该专集、UP、收藏夹或稍后再看任务单独限码率，请关闭上面的开关。
 				</div>
 			{:else}

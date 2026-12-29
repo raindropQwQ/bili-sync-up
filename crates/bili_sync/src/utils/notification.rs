@@ -106,6 +106,8 @@ pub struct NewVideoInfo {
     pub pubtime: Option<String>, // 使用字符串格式的北京时间
     pub episode_number: Option<i32>,
     pub video_id: Option<i32>, // 添加视频ID字段，用于过滤删除队列中的视频
+    /// 外源（YouTube/抖音/TikTok）视频链接；为空时按 B 站 BV 号拼链接。
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +170,12 @@ impl NotificationClient {
         }
 
         if summary.total_new_videos < self.config.notification_min_videos {
+            // 阈值没达到时明确写一行 INFO：否则用户只会看到「没有推送」，
+            // 分不清是没内容可推还是推送坏了。
+            info!(
+                "本轮新增视频 {} 个，未达到推送阈值 {}，跳过扫描完成推送",
+                summary.total_new_videos, self.config.notification_min_videos
+            );
             debug!(
                 "新增视频数量({})未达到推送阈值({})",
                 summary.total_new_videos, self.config.notification_min_videos
@@ -786,14 +794,16 @@ impl NotificationClient {
 
         let sample_payload = GenericWebhookRequest {
             source: "bili-sync".to_string(),
-            title: "Bili Sync 测试推送".to_string(),
+            title: "Bili Sync-up 测试推送".to_string(),
             content: "这是一条Webhook测试推送消息。".to_string(),
             channel: "webhook".to_string(),
             event: "test_notification".to_string(),
             sent_at: chrono::Local::now().to_rfc3339(),
         };
-        let mut config = NotificationConfig::default();
-        config.webhook_synology_chat_template = Some(template.to_string());
+        let config = NotificationConfig {
+            webhook_synology_chat_template: Some(template.to_string()),
+            ..Default::default()
+        };
         let client = Self::new(config);
         let rendered = client.render_synology_chat_text(&sample_payload);
         if rendered.trim().is_empty() {
@@ -808,7 +818,7 @@ impl NotificationClient {
         }
         let sample_payload = GenericWebhookRequest {
             source: "bili-sync".to_string(),
-            title: "Bili Sync 测试推送".to_string(),
+            title: "Bili Sync-up 测试推送".to_string(),
             content: "这是一条Webhook测试推送消息。".to_string(),
             channel: "webhook".to_string(),
             event: "test_notification".to_string(),
@@ -823,7 +833,7 @@ impl NotificationClient {
             return content.to_string();
         }
 
-        let suffix_bytes = suffix.as_bytes().len();
+        let suffix_bytes = suffix.len();
         if suffix_bytes >= max_bytes {
             let mut end = max_bytes;
             while end > 0 && !content.is_char_boundary(end) {
@@ -863,7 +873,7 @@ impl NotificationClient {
     }
 
     fn format_scan_message(&self, summary: &ScanSummary) -> (String, String) {
-        let title = "Bili Sync 扫描完成".to_string();
+        let title = "Bili Sync-up 扫描完成".to_string();
 
         // 限制最大内容长度为30KB（留一些余量）
         const MAX_CONTENT_LENGTH: usize = 30000;
@@ -907,6 +917,10 @@ impl NotificationClient {
                         "UP主投稿" => "🎯",
                         "稍后再看" => "⏰",
                         "番剧" => "📺",
+                        // 外源与 B 站源共用同一份扫描摘要，这里补平台图标。
+                        "YouTube" => "▶️",
+                        "抖音" => "🎵",
+                        "TikTok" => "🎶",
                         _ => "📄",
                     };
 
@@ -925,7 +939,7 @@ impl NotificationClient {
                     let mut sorted_videos = source_result.new_videos.clone();
                     if source_result.source_type == "番剧" {
                         // 番剧按集数降序排列（最新的集数在前）
-                        sorted_videos.sort_by(|a, b| b.episode_number.unwrap_or(0).cmp(&a.episode_number.unwrap_or(0)));
+                        sorted_videos.sort_by_key(|video| std::cmp::Reverse(video.episode_number.unwrap_or(0)));
                     } else {
                         // 其他视频按发布时间降序排列（最新的在前）
                         sorted_videos.sort_by(|a, b| {
@@ -954,12 +968,19 @@ impl NotificationClient {
 
                         // 清理视频标题中的特殊字符
                         let clean_title = Self::sanitize_for_serverchan(&video.title);
-                        let mut video_line =
-                            format!("- [{}](https://www.bilibili.com/video/{})", clean_title, video.bvid);
+                        // 外源视频用自身链接（YouTube/抖音/TikTok），B 站视频按 BV 号拼链接。
+                        let video_url = video
+                            .url
+                            .clone()
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| format!("https://www.bilibili.com/video/{}", video.bvid));
+                        let mut video_line = format!("- [{}]({})", clean_title, video_url);
 
                         // 添加额外信息
-                        if source_result.source_type == "番剧" && video.episode_number.is_some() {
-                            video_line.push_str(&format!(" (第{}集", video.episode_number.unwrap()));
+                        if let (true, Some(episode_number)) =
+                            (source_result.source_type == "番剧", video.episode_number)
+                        {
+                            video_line.push_str(&format!(" (第{}集", episode_number));
                             if let Some(pubtime) = &video.pubtime {
                                 video_line.push_str(&format!(", {}", compact_pubtime_text(pubtime)));
                             }
@@ -1010,7 +1031,7 @@ impl NotificationClient {
                     return Err(anyhow!("Server酱渠道已选择但未配置密钥"));
                 };
 
-                let title = "Bili Sync 测试推送";
+                let title = "Bili Sync-up 测试推送";
                 let content =
                     "这是一条测试推送消息。\n\n如果您收到此消息，说明Server酱推送配置正确。\n\n🎉 推送功能工作正常！";
 
@@ -1025,7 +1046,7 @@ impl NotificationClient {
                     return Err(anyhow!("Server酱3渠道已选择但未配置UID或SendKey"));
                 };
 
-                let title = "Bili Sync 测试推送";
+                let title = "Bili Sync-up 测试推送";
                 let content =
                     "这是一条测试推送消息。\n\n如果您收到此消息，说明Server酱3推送配置正确。\n\n🎉 推送功能工作正常！";
 
@@ -1034,7 +1055,7 @@ impl NotificationClient {
                 Ok(())
             }
             "wecom" => {
-                let title = "Bili Sync 测试推送";
+                let title = "Bili Sync-up 测试推送";
                 let content = "这是一条企业微信测试推送消息。\n\n如果您收到此消息，说明企业微信推送配置正确。\n\n🎉 推送功能工作正常！";
 
                 self.send_to_wecom(title, content).await?;
@@ -1055,7 +1076,7 @@ impl NotificationClient {
                     return Err(anyhow!("Webhook渠道已选择自定义请求 但未配置 POST Body"));
                 }
 
-                let title = "Bili Sync 测试推送";
+                let title = "Bili Sync-up 测试推送";
                 let content = "这是一条Webhook测试推送消息。\n\n如果您收到此消息，说明Webhook推送配置正确。\n\n🎉 推送功能工作正常！";
                 self.send_to_webhook(webhook_url, title, content, "test_notification")
                     .await?;
@@ -1073,7 +1094,7 @@ impl NotificationClient {
             return Err(anyhow!("未选择通知渠道"));
         }
 
-        let title = "Bili Sync 自定义测试推送";
+        let title = "Bili Sync-up 自定义测试推送";
         let content = format!("🧪 **自定义测试消息**\n\n{}", message);
 
         match active_channel {
@@ -1134,7 +1155,7 @@ impl NotificationClient {
             return Ok(());
         }
 
-        let title = "Bili Sync 风控验证提醒";
+        let title = "Bili Sync-up 风控验证提醒";
         let content = match mode {
             "manual" => "检测到B站风控验证，需要手动完成验证码。\n\n请访问管理页面 /captcha 完成验证。".to_string(),
             "auto" => "检测到B站风控验证，正在自动处理验证码...".to_string(),
@@ -1221,7 +1242,7 @@ impl NotificationClient {
             return Ok(());
         }
 
-        let title = "Bili Sync 视频结构变更提醒";
+        let title = "Bili Sync-up 视频结构变更提醒";
         let path_info = old_path
             .map(|p| format!("\n\n**原文件路径**: `{}`\n\n请手动清理原单P文件。", p))
             .unwrap_or_default();
@@ -1315,7 +1336,7 @@ impl NotificationClient {
             return Ok(());
         }
 
-        let title = format!("Bili Sync 错误提醒 - {}", error_type);
+        let title = format!("Bili Sync-up 错误提醒 - {}", error_type);
         let context_info = context.map(|c| format!("\n\n**上下文**: {}", c)).unwrap_or_default();
 
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1458,6 +1479,57 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
 
+    /// 扫描完成推送：外源视频用自身链接与平台图标，B 站视频仍按 BV 号拼链接。
+    #[test]
+    fn scan_message_links_external_videos_to_their_platform() {
+        let client = NotificationClient::new(NotificationConfig::default());
+        let summary = ScanSummary {
+            total_sources: 2,
+            total_new_videos: 2,
+            scan_duration: Duration::from_secs(90),
+            source_results: vec![
+                SourceScanResult {
+                    source_type: "YouTube".to_string(),
+                    source_name: "HDR VISION".to_string(),
+                    new_videos: vec![NewVideoInfo {
+                        title: "4K 测试视频".to_string(),
+                        bvid: "7zJqrGyiBRs".to_string(),
+                        pubtime: Some("20260921120000".to_string()),
+                        episode_number: None,
+                        video_id: None,
+                        url: Some("https://www.youtube.com/watch?v=7zJqrGyiBRs".to_string()),
+                    }],
+                },
+                SourceScanResult {
+                    source_type: "UP主投稿".to_string(),
+                    source_name: "测试UP".to_string(),
+                    new_videos: vec![NewVideoInfo {
+                        title: "B站视频".to_string(),
+                        bvid: "BV1xx411c7mD".to_string(),
+                        pubtime: None,
+                        episode_number: None,
+                        video_id: None,
+                        url: None,
+                    }],
+                },
+            ],
+        };
+
+        let (title, content) = client.format_scan_message(&summary);
+        assert!(title.contains("扫描完成"), "title: {title}");
+        assert!(content.contains("扫描视频源: 2个"), "content: {content}");
+        assert!(content.contains("新增视频: 2个"), "content: {content}");
+        assert!(content.contains("▶️"), "外源应有平台图标: {content}");
+        assert!(
+            content.contains("(https://www.youtube.com/watch?v=7zJqrGyiBRs)"),
+            "外源视频应使用自身链接: {content}"
+        );
+        assert!(
+            content.contains("https://www.bilibili.com/video/BV1xx411c7mD"),
+            "B 站视频仍按 BV 号拼链接: {content}"
+        );
+    }
+
     #[test]
     fn test_wecom_response_success() {
         let resp = WecomResponse {
@@ -1475,8 +1547,10 @@ mod tests {
 
     #[test]
     fn test_notification_config_validation() {
-        let mut config = NotificationConfig::default();
-        config.enable_scan_notifications = true;
+        let mut config = NotificationConfig {
+            enable_scan_notifications: true,
+            ..Default::default()
+        };
 
         // 未配置任何渠道应该失败
         assert!(config.validate().is_err());
@@ -1678,8 +1752,10 @@ mod tests {
     async fn test_send_to_webhook_sends_custom_headers() {
         let (url, captured) = spawn_capture_server("/notify").await.expect("start capture server");
 
-        let mut config = NotificationConfig::default();
-        config.active_channel = "webhook".to_string();
+        let mut config = NotificationConfig {
+            active_channel: "webhook".to_string(),
+            ..Default::default()
+        };
         config.webhook_url = Some(url);
         config.webhook_custom_headers =
             Some(r#"{"Authorization":"Bearer custom-token","X-Channel":"clawbot"}"#.to_string());
@@ -1715,8 +1791,10 @@ mod tests {
             .await
             .expect("start capture server");
 
-        let mut config = NotificationConfig::default();
-        config.active_channel = "webhook".to_string();
+        let mut config = NotificationConfig {
+            active_channel: "webhook".to_string(),
+            ..Default::default()
+        };
         config.webhook_url = Some(url);
         config.webhook_bearer_token = Some("default-token".to_string());
         config.webhook_custom_headers =
@@ -1756,8 +1834,10 @@ mod tests {
             .await
             .expect("start Synology Chat capture server");
 
-        let mut config = NotificationConfig::default();
-        config.active_channel = "webhook".to_string();
+        let mut config = NotificationConfig {
+            active_channel: "webhook".to_string(),
+            ..Default::default()
+        };
         config.webhook_url = Some(url);
         config.webhook_format = "synology_chat".to_string();
         config.webhook_custom_headers = Some(r#"{"Content-Type":"application/json"}"#.to_string());
@@ -1802,8 +1882,10 @@ mod tests {
     async fn test_send_error_skips_webhook_when_custom_body_missing() {
         let (url, captured) = spawn_capture_server("/notify").await.expect("start capture server");
 
-        let mut config = NotificationConfig::default();
-        config.active_channel = "webhook".to_string();
+        let mut config = NotificationConfig {
+            active_channel: "webhook".to_string(),
+            ..Default::default()
+        };
         config.webhook_url = Some(url);
         config.webhook_format = "custom".to_string();
 
@@ -1821,8 +1903,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_test_notification_errors_when_custom_body_missing() {
-        let mut config = NotificationConfig::default();
-        config.active_channel = "webhook".to_string();
+        let mut config = NotificationConfig {
+            active_channel: "webhook".to_string(),
+            ..Default::default()
+        };
         config.webhook_url = Some("http://127.0.0.1:65535/notify".to_string());
         config.webhook_format = "custom".to_string();
 

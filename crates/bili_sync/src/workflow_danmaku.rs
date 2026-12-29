@@ -14,7 +14,7 @@ use tracing::info;
 
 use crate::bilibili::{parse_event_name, DanmakuElem, DanmakuWriter, Dimension, PageInfo as BiliPageInfo, Video};
 use crate::config::Config;
-use crate::utils::danmaku_schedule::{should_sync_danmaku, stage_for_age, Decision, Stage};
+use crate::utils::danmaku_schedule::{resolve_sync_stage, should_sync_danmaku, stage_for_age, Decision, Stage};
 use crate::utils::status::{PageStatus, VideoStatus, STATUS_OK};
 use crate::utils::time_format::{beijing_timezone, parse_time_string, to_standard_string};
 
@@ -414,25 +414,36 @@ fn danmaku_subtask_completed(status: u32) -> bool {
     slot == STATUS_OK
 }
 
-pub async fn sync_page_danmaku(
-    bili_video: &Video<'_>,
-    config: &Config,
-    video_model: &video::Model,
-    db_page: &page::Model,
-    fresh: &BiliPageInfo,
-    danmaku_path: &Path,
-    next_stage: Option<Stage>,
-    now: DateTime<Utc>,
-    token: CancellationToken,
-) -> Result<PageDanmakuSyncUpdate> {
+pub(crate) struct SyncPageDanmakuInput<'a> {
+    pub(crate) bili_video: &'a Video<'a>,
+    pub(crate) config: &'a Config,
+    pub(crate) video_model: &'a video::Model,
+    pub(crate) db_page: &'a page::Model,
+    pub(crate) fresh: &'a BiliPageInfo,
+    pub(crate) danmaku_path: &'a Path,
+    pub(crate) next_stage: Option<Stage>,
+    pub(crate) now: DateTime<Utc>,
+    pub(crate) token: CancellationToken,
+}
+
+pub async fn sync_page_danmaku(p: SyncPageDanmakuInput<'_>) -> Result<PageDanmakuSyncUpdate> {
+    let SyncPageDanmakuInput {
+        bili_video,
+        config,
+        video_model,
+        db_page,
+        fresh,
+        danmaku_path,
+        next_stage,
+        now,
+        token,
+    } = p;
     if fresh.cid <= 0 {
         bail!("分页 pid={} 返回了无效 cid", fresh.page);
     }
 
     let pubtime = stored_beijing_naive_to_utc(video_model.pubtime);
-    let resolved_stage = next_stage.unwrap_or_else(|| {
-        crate::utils::danmaku_schedule::stage_for_age(&config.danmaku_update_policy, pubtime, now, false)
-    });
+    let resolved_stage = resolve_sync_stage(&config.danmaku_update_policy, pubtime, now, next_stage);
     let (fresh_width, fresh_height) = extract_dimension(fresh.dimension.as_ref());
     let fresh_duration = if fresh.duration > 0 {
         fresh.duration
@@ -478,8 +489,8 @@ pub async fn sync_page_danmaku(
     let file_exists = tokio::fs::metadata(&danmaku_path).await.is_ok();
     let fetched_danmaku_count = danmaku_elems.len() as u32;
     let last_write_count = if file_exists && !cid_changed {
-        let existing_cursor = load_existing_danmaku_cursor(&danmaku_path).await?;
-        let cutoff = incremental_cutoff_timestamp(&danmaku_path, last_synced, &existing_cursor).await?;
+        let existing_cursor = load_existing_danmaku_cursor(danmaku_path).await?;
+        let cutoff = incremental_cutoff_timestamp(danmaku_path, last_synced, &existing_cursor).await?;
         let incremental_elems = filter_incremental_danmaku(danmaku_elems, cutoff, &existing_cursor);
         let incremental_count = incremental_elems.len() as u32;
         if !incremental_elems.is_empty() {
@@ -491,7 +502,7 @@ pub async fn sync_page_danmaku(
         }
         incremental_count
     } else {
-        let tmp_path = make_tmp_path(&danmaku_path);
+        let tmp_path = make_tmp_path(danmaku_path);
         let writer = DanmakuWriter::new(
             &page_info_for_danmaku,
             danmaku_elems.into_iter().map(Into::into).collect(),
@@ -781,12 +792,16 @@ mod tests {
             is_charge_video: Set(false),
             charge_can_play: Set(false),
             total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
         .insert(db)
         .await
         .expect("应能插入测试视频");
     }
 
+    /// 测试辅助：插入一条分页记录。参数全列出来更好读，故豁免参数个数检查。
+    #[allow(clippy::too_many_arguments, reason = "测试夹具，参数列出来比结构体更直观")]
     async fn insert_test_page(
         db: &DatabaseConnection,
         id: i32,

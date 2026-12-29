@@ -61,6 +61,9 @@ pub async fn reload_config_bundle() -> Result<()> {
         warn!("检测到模板配置变化，现有视频重新处理时将从原始路径重新计算");
     }
 
+    // 同步依赖配置的全局开关
+    crate::utils::filenamify::set_strict_cleaning_enabled(new_bundle.config.filename_strict_cleaning);
+
     // 原子性更新配置包
     CONFIG_BUNDLE.store(Arc::new(new_bundle));
     debug!("配置包已重新加载并验证");
@@ -222,6 +225,12 @@ pub static TEMPLATE: Lazy<handlebars::Handlebars<'static>> = Lazy::new(|| {
     });
     handlebars.register_helper("truncate", Box::new(truncate));
 
+    // 按 UTF-8 字节截取（中文约 3 字节/字），与下载引擎保持一致。
+    handlebars_helper!(truncate_bytes: |s: String, len: usize| {
+        crate::utils::filenamify::truncate_utf8_bytes(&s, len)
+    });
+    handlebars.register_helper("truncate_bytes", Box::new(truncate_bytes));
+
     // 注册所有必需的模板
     let video_name = Box::leak(config.video_name.to_string().into_boxed_str());
     let page_name = Box::leak(config.page_name.to_string().into_boxed_str());
@@ -299,6 +308,9 @@ pub async fn init_config_with_database(db: sea_orm::DatabaseConnection) -> Resul
     // 设置全局配置管理器
     set_config_manager(manager);
 
+    // 同步依赖配置的全局开关
+    crate::utils::filenamify::set_strict_cleaning_enabled(new_bundle.config.filename_strict_cleaning);
+
     // 更新全局配置包
     CONFIG_BUNDLE.store(Arc::new(new_bundle));
 
@@ -312,6 +324,7 @@ pub async fn init_config_with_database(db: sea_orm::DatabaseConnection) -> Resul
         } else {
             info!("您可以访问管理页 http://{}/ 添加视频源", config.bind_address);
         }
+        crate::workflow::log_download_staging_residue(&config).await;
     }
     #[cfg(test)]
     {
@@ -337,9 +350,18 @@ pub fn load_config() -> Config {
 /// 全局的 ARGS，用来解析命令行参数
 pub static ARGS: Lazy<Args> = Lazy::new(Args::parse);
 
-/// 全局的 CONFIG_DIR，表示配置文件夹的路径
-pub static CONFIG_DIR: Lazy<PathBuf> =
-    Lazy::new(|| dirs::config_dir().expect("No config path found").join("bili-sync"));
+/// 全局的 CONFIG_DIR，表示配置文件夹的路径。
+/// 默认 `dirs::config_dir()/bili-sync`；可通过 `BILI_SYNC_CONFIG_DIR` 环境变量
+/// 覆盖（多实例 / 隔离测试 / Docker 迁移配置目录时使用）。
+pub static CONFIG_DIR: Lazy<PathBuf> = Lazy::new(|| {
+    if let Ok(override_dir) = std::env::var("BILI_SYNC_CONFIG_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::config_dir().expect("No config path found").join("bili-sync")
+});
 
 #[cfg(not(test))]
 fn load_config_impl() -> Config {

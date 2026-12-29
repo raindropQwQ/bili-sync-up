@@ -146,6 +146,9 @@ pub struct ParallelDownloadConfig {
     /// 是否优先使用 aria2（关闭后将使用原生多线程分片下载）
     #[serde(default = "default_parallel_download_use_aria2")]
     pub use_aria2: bool,
+    /// YouTube/GoogleVideo 单文件并发连接数（默认 16，范围 1~32；不再与下载线程数取较小值）
+    #[serde(default = "default_googlevideo_max_connections")]
+    pub googlevideo_max_connections: usize,
 }
 
 fn default_parallel_download_enabled() -> bool {
@@ -160,12 +163,17 @@ fn default_parallel_download_use_aria2() -> bool {
     false
 }
 
+fn default_googlevideo_max_connections() -> usize {
+    16
+}
+
 impl Default for ParallelDownloadConfig {
     fn default() -> Self {
         Self {
             enabled: default_parallel_download_enabled(),
             threads: default_parallel_download_threads(),
             use_aria2: default_parallel_download_use_aria2(),
+            googlevideo_max_connections: default_googlevideo_max_connections(),
         }
     }
 }
@@ -287,10 +295,13 @@ pub struct SubmissionRiskControlConfig {
     pub audio_only_use_low_qn_for_playurl: bool,
 }
 
-/// UP主投稿源扫描优化配置
+/// B站合集/收藏夹/UP主投稿源扫描优化配置。
+///
+/// 字段名保留 `submission_*` 是为了兼容已有配置和 API；实际分批扫描覆盖三类源，
+/// 自适应扫描也会对合集和收藏夹生效。
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SubmissionScanStrategyConfig {
-    /// 每轮最多扫描的投稿源数量；0 表示不限制（保持旧行为）
+    /// 每轮最多扫描的合集/收藏夹/投稿源总数；0 表示不限制（保持旧行为）
     #[serde(default = "default_submission_scan_batch_size")]
     pub batch_size: usize,
     /// 是否启用自适应扫描频率（无更新的源自动降频）
@@ -517,6 +528,39 @@ impl Default for SubmissionRiskControlConfig {
     }
 }
 
+#[allow(dead_code)]
+pub trait PathSafeTemplate {
+    fn path_safe_register(&mut self, name: &'static str, template: &'static str) -> Result<()>;
+    fn path_safe_render(&self, name: &'static str, data: &serde_json::Value) -> Result<String>;
+}
+
+/// 通过将模板字符串中的分隔符替换为自定义的字符串，使得模板字符串中的分隔符得以保留
+impl PathSafeTemplate for handlebars::Handlebars<'_> {
+    fn path_safe_register(&mut self, name: &'static str, template: &'static str) -> Result<()> {
+        // 处理连续的路径分隔符，然后区分Unix风格和Windows风格
+        let safe_template = template
+            .replace("\\\\", "__WIN_SEP__")   // 连续的Windows反斜杠当作一个分隔符
+            .replace("//", "__UNIX_SEP__")    // 连续的Unix正斜杠当作一个分隔符
+            .replace('/', "__UNIX_SEP__")     // 单个Unix风格正斜杠
+            .replace('\\', "__WIN_SEP__"); // 单个Windows风格反斜杠
+        Ok(self.register_template_string(name, safe_template)?)
+    }
+
+    fn path_safe_render(&self, name: &'static str, data: &serde_json::Value) -> Result<String> {
+        let rendered = filenamify(&self.render(name, data)?);
+        #[cfg(windows)]
+        {
+            // Windows系统下：Unix风格转为下划线，Windows风格保持为反斜杠
+            Ok(rendered.replace("__UNIX_SEP__", "_").replace("__WIN_SEP__", "\\"))
+        }
+        #[cfg(not(windows))]
+        {
+            // 非Windows系统下：Unix风格转为正斜杠，Windows风格转为下划线
+            Ok(rendered.replace("__UNIX_SEP__", "/").replace("__WIN_SEP__", "_"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod submission_risk_control_config_tests {
     use super::SubmissionRiskControlConfig;
@@ -561,38 +605,5 @@ mod submission_risk_control_config_tests {
         assert_eq!(value["large_source_max_videos_per_round"], 7);
         assert_eq!(value["large_source_playurl_duration_ms"], 1500);
         assert_eq!(value["audio_only_use_low_qn_for_playurl"], true);
-    }
-}
-
-#[allow(dead_code)]
-pub trait PathSafeTemplate {
-    fn path_safe_register(&mut self, name: &'static str, template: &'static str) -> Result<()>;
-    fn path_safe_render(&self, name: &'static str, data: &serde_json::Value) -> Result<String>;
-}
-
-/// 通过将模板字符串中的分隔符替换为自定义的字符串，使得模板字符串中的分隔符得以保留
-impl PathSafeTemplate for handlebars::Handlebars<'_> {
-    fn path_safe_register(&mut self, name: &'static str, template: &'static str) -> Result<()> {
-        // 处理连续的路径分隔符，然后区分Unix风格和Windows风格
-        let safe_template = template
-            .replace("\\\\", "__WIN_SEP__")   // 连续的Windows反斜杠当作一个分隔符
-            .replace("//", "__UNIX_SEP__")    // 连续的Unix正斜杠当作一个分隔符
-            .replace('/', "__UNIX_SEP__")     // 单个Unix风格正斜杠
-            .replace('\\', "__WIN_SEP__"); // 单个Windows风格反斜杠
-        Ok(self.register_template_string(name, safe_template)?)
-    }
-
-    fn path_safe_render(&self, name: &'static str, data: &serde_json::Value) -> Result<String> {
-        let rendered = filenamify(&self.render(name, data)?);
-        #[cfg(windows)]
-        {
-            // Windows系统下：Unix风格转为下划线，Windows风格保持为反斜杠
-            Ok(rendered.replace("__UNIX_SEP__", "_").replace("__WIN_SEP__", "\\"))
-        }
-        #[cfg(not(windows))]
-        {
-            // 非Windows系统下：Unix风格转为正斜杠，Windows风格转为下划线
-            Ok(rendered.replace("__UNIX_SEP__", "/").replace("__WIN_SEP__", "_"))
-        }
     }
 }

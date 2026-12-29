@@ -37,6 +37,7 @@ impl VideoInfo {
                 pubtime,
                 title,
                 arc,
+                season_id,
                 ..
             } => {
                 // 从arc中提取upper信息
@@ -62,6 +63,7 @@ impl VideoInfo {
                     upper_id: Set(upper_id.unwrap_or_default()),
                     upper_name: Set(upper_name.unwrap_or_default()),
                     upper_face: Set(upper_face.unwrap_or_default()),
+                    season_id: Set(season_id),
                     cid: Set(None), // 后续通过get_view_info填充
                     ..default
                 }
@@ -253,6 +255,95 @@ impl VideoInfo {
                     ..default
                 }
             }
+            VideoInfo::Pugv {
+                title,
+                season_id,
+                ep_id,
+                bvid,
+                cid,
+                cover,
+                intro,
+                pubtime,
+                show_title,
+                episode_number,
+                share_copy,
+                lecturer,
+                lecturer_id,
+                lecturer_face,
+                ..
+            } => bili_sync_entity::video::ActiveModel {
+                bvid: Set(bvid),
+                // 优先用「课程名 课时名」，信息量最大，且与番剧的 share_copy 策略一致
+                name: Set(share_copy
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| show_title.clone())
+                    .unwrap_or(title)),
+                intro: Set(intro),
+                cover: Set(cover),
+                ctime: Set(pubtime
+                    .with_timezone(&crate::utils::time_format::beijing_timezone())
+                    .naive_local()),
+                pubtime: Set(pubtime
+                    .with_timezone(&crate::utils::time_format::beijing_timezone())
+                    .naive_local()),
+                favtime: Set(pubtime
+                    .with_timezone(&crate::utils::time_format::beijing_timezone())
+                    .naive_local()),
+                // 课程按普通视频的目录/命名逻辑落盘（category=2），
+                // 避免被误判为番剧而走 pgc 的弹幕/NFO 路径
+                category: Set(2),
+                valid: Set(true),
+                upper_name: Set(lecturer.unwrap_or_default()),
+                upper_id: Set(lecturer_id.unwrap_or_default()),
+                upper_face: Set(lecturer_face.unwrap_or_default()),
+                season_id: Set(Some(season_id)),
+                ep_id: Set(Some(ep_id)),
+                episode_number: Set(episode_number),
+                share_copy: Set(share_copy),
+                cid: Set(cid.parse::<i64>().ok()),
+                ..default
+            },
+            VideoInfo::Manga {
+                title,
+                ep_id,
+                bvid,
+                cover,
+                intro,
+                pubtime,
+                show_title,
+                episode_number,
+                share_copy,
+                author,
+                ..
+            } => bili_sync_entity::video::ActiveModel {
+                bvid: Set(bvid),
+                // 与课程一致：优先「作品名 话标题」，信息量最大
+                name: Set(share_copy
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| show_title.clone())
+                    .unwrap_or(title)),
+                intro: Set(intro),
+                cover: Set(cover),
+                ctime: Set(pubtime
+                    .with_timezone(&crate::utils::time_format::beijing_timezone())
+                    .naive_local()),
+                pubtime: Set(pubtime
+                    .with_timezone(&crate::utils::time_format::beijing_timezone())
+                    .naive_local()),
+                favtime: Set(pubtime
+                    .with_timezone(&crate::utils::time_format::beijing_timezone())
+                    .naive_local()),
+                // 漫画按普通视频的 category 落库，但下载阶段会走漫画专用分支
+                category: Set(2),
+                valid: Set(true),
+                upper_name: Set(author.unwrap_or_default()),
+                ep_id: Set(Some(ep_id)),
+                episode_number: Set(episode_number),
+                share_copy: Set(share_copy),
+                ..default
+            },
             _ => unreachable!(),
         }
     }
@@ -260,6 +351,11 @@ impl VideoInfo {
     /// 填充视频详情时调用，该方法会将视频详情附加到原有的 Model 上
     /// 特殊地，如果在检测视频更新时记录了 favtime，那么 favtime 会维持原样，否则会使用 pubtime 填充
     pub fn into_detail_model(self, base_model: bili_sync_entity::video::Model) -> bili_sync_entity::video::ActiveModel {
+        // 已下载视频的“详情刷新”只更新元数据，不能把已有子任务状态打回 0，
+        // 否则重置 NFO 会连带重新下载媒体。
+        let preserved_download_status = base_model.download_status;
+        let is_metadata_refresh = base_model.metadata_refresh_pending;
+
         match self {
             VideoInfo::Detail {
                 title,
@@ -343,7 +439,11 @@ impl VideoInfo {
                             .with_timezone(&crate::utils::time_format::beijing_timezone())
                             .naive_local()) // 未设置过 favtime，使用 pubtime 填充
                     },
-                    download_status: Set(0),
+                    download_status: Set(if is_metadata_refresh {
+                        preserved_download_status
+                    } else {
+                        0
+                    }),
                     valid: Set(state == 0),
                     upper_id: Set(upper.mid),
                     upper_name: Set(upper.name),
@@ -365,6 +465,11 @@ impl VideoInfo {
                     ..base_model.into_active_model()
                 }
             }
+            // 课程（pugv）不使用常规稿件详情接口，详情字段在入库时就已完整，
+            // 这里直接原样保留，避免误触发 unreachable。
+            VideoInfo::Pugv { .. } => base_model.into_active_model(),
+            // 漫画同理：详情字段（章节元信息）在入库时就已完整。
+            VideoInfo::Manga { .. } => base_model.into_active_model(),
             _ => unreachable!(),
         }
     }
@@ -377,7 +482,9 @@ impl VideoInfo {
             | VideoInfo::WatchLater { fav_time: time, .. }
             | VideoInfo::Submission { ctime: time, .. }
             | VideoInfo::Dynamic { pubtime: time, .. }
-            | VideoInfo::Bangumi { pubtime: time, .. } => time,
+            | VideoInfo::Bangumi { pubtime: time, .. }
+            | VideoInfo::Pugv { pubtime: time, .. }
+            | VideoInfo::Manga { pubtime: time, .. } => time,
             _ => unreachable!(),
         }
     }
@@ -410,6 +517,80 @@ impl PageInfo {
             download_status: Set(0),
             created_at: Set(crate::utils::time_format::now_standard_string()),
             ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::ActiveValue::Set;
+    use serde_json::json;
+
+    fn detail_info() -> VideoInfo {
+        serde_json::from_value(json!({
+            "title": "联合投稿视频",
+            "bvid": "BV1xx411c7mD",
+            "desc": "简介",
+            "pic": "https://example.com/cover.jpg",
+            "owner": {
+                "mid": 1000,
+                "name": "主UP",
+                "face": "https://example.com/face.jpg"
+            },
+            "ctime": 1640995200,
+            "pubdate": 1640995200,
+            "duration": 60,
+            "pages": [],
+            "state": 0,
+            "show_title": null,
+            "staff": [
+                {
+                    "mid": 1000,
+                    "title": "UP主",
+                    "name": "主UP",
+                    "face": "https://example.com/face.jpg"
+                },
+                {
+                    "mid": 2000,
+                    "title": "参演",
+                    "name": "合作UP",
+                    "face": "https://example.com/coface.jpg"
+                }
+            ],
+            "is_upower_exclusive": false,
+            "is_upower_play": false,
+            "ugc_season": null
+        }))
+        .expect("详情 JSON 应能解析")
+    }
+
+    #[test]
+    fn metadata_refresh_preserves_download_status() {
+        let status = 0x8000_0FFF;
+        let base = bili_sync_entity::video::Model {
+            id: 1,
+            download_status: status,
+            metadata_refresh_pending: true,
+            ..Default::default()
+        };
+
+        let active = detail_info().into_detail_model(base);
+        match active.download_status {
+            Set(value) => assert_eq!(value, status, "详情刷新不应重置已完成任务状态"),
+            other => panic!("download_status 应被显式写入，实际为 {other:?}"),
+        }
+
+        let base = bili_sync_entity::video::Model {
+            id: 1,
+            download_status: status,
+            metadata_refresh_pending: false,
+            ..Default::default()
+        };
+        let active = detail_info().into_detail_model(base);
+        match active.download_status {
+            Set(value) => assert_eq!(value, 0, "首次填充详情仍应从 0 开始"),
+            other => panic!("download_status 应被显式写入，实际为 {other:?}"),
         }
     }
 }

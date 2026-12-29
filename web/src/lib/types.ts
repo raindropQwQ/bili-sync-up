@@ -5,20 +5,245 @@ export interface ApiResponse<T> {
 	data: T;
 }
 
+export type YouTubeSourceType =
+	| 'subscriptions'
+	| 'channel'
+	| 'tiktok'
+	| 'tiktok_favorite'
+	| 'tiktok_collection'
+	| 'playlist'
+	| 'liked'
+	| 'watch_later'
+	| 'douyin'
+	| 'douyin_liked'
+	| 'douyin_collection'
+	| 'douyin_watch_later'
+	| 'douyin_theater'
+	| 'douyin_series'
+	| 'douyin_mix';
+
+export interface YouTubeSource {
+	id: number;
+	source_type: YouTubeSourceType;
+	name: string;
+	url: string;
+	path: string;
+	enabled: boolean;
+	scan_deleted_videos: boolean;
+	scan_deleted_videos_once: boolean;
+	audio_only: boolean;
+	audio_only_m4a_only: boolean;
+	flat_folder: boolean;
+	generate_image_post_video: boolean; // 图文作品是否额外合成幻灯片 MP4
+	download_danmaku: boolean;
+	download_subtitle: boolean;
+	ai_subtitle_language: string;
+	ai_rename: boolean;
+	ai_rename_video_prompt: string;
+	ai_rename_audio_prompt: string;
+	ai_rename_enable_multi_page: boolean;
+	ai_rename_enable_collection: boolean;
+	ai_rename_enable_bangumi: boolean;
+	ai_rename_rename_parent_dir: boolean;
+	filter_option?: FilterOption | null;
+	blacklist_keywords: string[];
+	whitelist_keywords: string[];
+	case_sensitive: boolean;
+	min_duration_seconds?: number | null;
+	max_duration_seconds?: number | null;
+	published_after?: string | null;
+	published_before?: string | null;
+	selected_videos: string[];
+	selected_channels: string[];
+	last_scan_at?: string | null;
+	pending_count: number;
+	completed_count: number;
+	failed_count: number;
+	skipped_count: number;
+}
+
+export interface CreateYouTubeSourceRequest {
+	source_type: YouTubeSourceType;
+	name: string;
+	url?: string;
+	path: string;
+	audio_only: boolean;
+	audio_only_m4a_only?: boolean;
+	flat_folder?: boolean;
+	generate_image_post_video?: boolean;
+	download_danmaku?: boolean;
+	download_subtitle: boolean;
+	ai_subtitle_language?: string;
+	ai_rename?: boolean;
+	ai_rename_video_prompt?: string;
+	ai_rename_audio_prompt?: string;
+	ai_rename_enable_multi_page?: boolean;
+	ai_rename_enable_collection?: boolean;
+	ai_rename_enable_bangumi?: boolean;
+	ai_rename_rename_parent_dir?: boolean;
+	filter_option?: FilterOption;
+	blacklist_keywords?: string[];
+	whitelist_keywords?: string[];
+	case_sensitive?: boolean;
+	min_duration_seconds?: number | null;
+	max_duration_seconds?: number | null;
+	published_after?: string;
+	published_before?: string;
+	selected_videos?: string[];
+	selected_channels?: string[];
+}
+
+export interface YouTubeVideo {
+	id: number;
+	source_id: number;
+	youtube_id: string;
+	url: string;
+	title: string;
+	uploader: string;
+	thumbnail?: string | null;
+	published_at?: string | null;
+	duration_seconds?: number | null;
+	download_status: 'pending' | 'downloading' | 'completed' | 'failed' | 'skipped' | 'unavailable';
+	retry_count: number;
+	output_path?: string | null;
+	error_message?: string | null;
+}
+
+export interface YouTubeStatusResponse {
+	ytdlp_available: boolean;
+	ytdlp_version?: string | null;
+	/** 是否导入过凭证（只读本地，不做联网探测） */
+	logged_in: boolean;
+	/** 最近一次联网登录探测的结论，由后台守护任务刷新；从未检查过时为 null */
+	session_check?: YouTubeSessionCheck | null;
+	default_output_path: string;
+	container_runtime: boolean;
+	cookie_path: string;
+}
+
+export interface YtDlpUpdateResponse {
+	/** 本次是否真的下载并替换了 yt-dlp */
+	updated: boolean;
+	previous_version?: string | null;
+	current_version?: string | null;
+	latest_version: string;
+	message: string;
+}
+
+export interface YouTubeSessionCheck {
+	/** valid：探测确实登录成功；expired：确实返回未登录；unclear：代理/风控/超时等无法判断 */
+	state: 'valid' | 'expired' | 'unclear';
+	message: string;
+	checked_at: string;
+}
+
+export interface DouyinStatusResponse {
+	logged_in: boolean;
+	cookie_path: string;
+}
+
+export interface TikTokStatusResponse {
+	logged_in: boolean;
+	cookie_path: string;
+}
+
+export interface TikTokSecUidStatusResponse {
+	/** 手动设置并保存的账号 secUid；未设置时为 null */
+	manual_sec_uid: string | null;
+}
+
+export interface YouTubeSearchRequest {
+	keyword: string;
+	source_type: 'channel' | 'playlist';
+}
+
+export interface YouTubeSearchResponse {
+	success: boolean;
+	results: SearchResultItem[];
+	total: number;
+}
+
+export interface YouTubeSourceVideosRequest {
+	url?: string;
+	source_type: 'subscriptions' | 'channel' | 'playlist' | 'liked' | 'watch_later';
+	page?: number;
+	page_size?: number;
+	keyword?: string;
+}
+
+export interface YouTubeLoginResponse {
+	logged_in: boolean;
+	message: string;
+}
+
+/** 删除外源平台（YouTube/抖音/TikTok）本地凭证的返回；幂等，本来没凭证也返回成功 */
+export interface CredentialClearResponse {
+	platform: string;
+	logged_in: boolean;
+	message: string;
+}
+
+export interface UpdateYouTubeSourceRequest {
+	name?: string;
+	path?: string;
+	audio_only?: boolean;
+	audio_only_m4a_only?: boolean;
+	flat_folder?: boolean;
+	generate_image_post_video?: boolean;
+	download_danmaku?: boolean;
+	download_subtitle?: boolean;
+	ai_subtitle_language?: string;
+	ai_rename?: boolean;
+	ai_rename_video_prompt?: string;
+	ai_rename_audio_prompt?: string;
+	ai_rename_enable_multi_page?: boolean;
+	ai_rename_enable_collection?: boolean;
+	ai_rename_enable_bangumi?: boolean;
+	ai_rename_rename_parent_dir?: boolean;
+	filter_option?: FilterOption | null;
+	inherit_filter_option?: boolean;
+	blacklist_keywords?: string[];
+	whitelist_keywords?: string[];
+	case_sensitive?: boolean;
+	min_duration_seconds?: number | null;
+	max_duration_seconds?: number | null;
+	published_after?: string | null;
+	published_before?: string | null;
+}
+
+export interface YouTubeQueueStatusResponse {
+	pending: number;
+	downloading: number;
+	completed: number;
+	failed: number;
+	skipped: number;
+	tasks: YouTubeVideo[];
+}
+
 // 排序字段枚举
 export type SortBy =
-	'id' | 'name' | 'upper_name' | 'created_at' | 'pubtime' | 'is_charge_video' | 'file_size';
+	| 'id'
+	| 'name'
+	| 'upper_name'
+	| 'created_at'
+	| 'pubtime'
+	| 'is_charge_video'
+	| 'file_size';
 
 // 排序顺序枚举
 export type SortOrder = 'asc' | 'desc';
 
 // 请求参数类型
 export interface VideosRequest {
+	platform?: 'bilibili' | 'youtube' | 'douyin' | 'tiktok';
+	youtube?: number;
 	collection?: number;
 	favorite?: number;
 	submission?: number;
 	watch_later?: number;
 	bangumi?: number;
+	pugv?: number;
+	manga?: number;
 	query?: string;
 	page?: number;
 	page_size?: number;
@@ -39,6 +264,7 @@ export type VideoQuality =
 	| 'Quality720p'
 	| 'Quality1080p'
 	| 'Quality1080pPLUS'
+	| 'QualityAiRepair'
 	| 'Quality1080p60'
 	| 'Quality4k'
 	| 'QualityHdr'
@@ -65,6 +291,7 @@ export interface FilterOption {
 	no_dolby_audio: boolean;
 	no_hdr: boolean;
 	no_hires: boolean;
+	prefer_douyin_original: boolean;
 }
 
 // 视频来源类型
@@ -73,6 +300,12 @@ export interface VideoSource {
 	name: string;
 	enabled: boolean;
 	path: string;
+	url?: string;
+	source_type?: YouTubeSourceType;
+	last_scan_at?: string | null;
+	pending_count?: number;
+	completed_count?: number;
+	failed_count?: number;
 	latest_row_at?: string | null; // 最近一条视频的发布时间（北京时间）
 	scan_deleted_videos: boolean;
 	scan_deleted_videos_once: boolean;
@@ -105,11 +338,12 @@ export interface VideoSource {
 	audio_only: boolean; // 仅下载音频（输出m4a格式）
 	audio_only_m4a_only: boolean; // 仅音频时只保留m4a（不下载封面/nfo/弹幕/字幕）
 	flat_folder: boolean; // 平铺目录模式（不为每个视频创建子文件夹）
+	generate_image_post_video?: boolean; // 图文作品是否额外合成幻灯片 MP4
 	split_chapters_after_download: boolean; // 下载后按播放器章节切分为独立视频
 	download_charge_videos: boolean; // 是否下载充电视频
 	download_danmaku: boolean; // 是否下载弹幕
 	download_subtitle: boolean; // 是否下载字幕
-	download_ai_subtitle: boolean; // 是否下载 B 站 AI 字幕
+	download_ai_subtitle: boolean; // 是否下载 B 站 AI 字幕；外部源无独立开关，回显为字幕开关状态
 	ai_subtitle_language: string; // AI 字幕优先语言
 	ai_rename: boolean; // 是否启用AI重命名
 	ai_rename_video_prompt: string; // AI重命名视频提示词
@@ -127,6 +361,11 @@ export interface VideoSourcesResponse {
 	submission: VideoSource[];
 	watch_later: VideoSource[];
 	bangumi: VideoSource[];
+	pugv: VideoSource[];
+	manga: VideoSource[];
+	youtube: VideoSource[];
+	douyin: VideoSource[];
+	tiktok: VideoSource[];
 }
 
 // 视频信息类型
@@ -141,7 +380,14 @@ export interface VideoInfo {
 	cover: string;
 	valid: boolean;
 	is_charge_video: boolean;
+	is_image_post?: boolean;
+	// 图集作品是否只由视频段组成（多段视频/动态，没有可查看的原图）
+	image_post_video_only?: boolean;
+	is_story?: boolean; // 抖音日常 story 作品
+	image_urls?: string[];
 	bangumi_title?: string; // 番剧真实标题，用于番剧类型视频的显示
+	url?: string; // 平台原始视频地址（外部平台使用）
+	skip_reason?: string; // 主动跳过下载的原因（如未达到最低分辨率）；无此字段表示正常
 }
 
 // 视频列表响应类型
@@ -174,6 +420,25 @@ export interface VideoSourceTag {
 	audio_only: boolean;
 	audio_only_m4a_only: boolean;
 	flat_folder: boolean;
+	generate_image_post_video: boolean;
+}
+
+// 漫画一话（一个 CBZ 压缩包）里的单页
+export interface MangaChapterPage {
+	index: number;
+	name: string;
+	size: number;
+}
+
+// 漫画一话的阅读清单（对应本地 CBZ 压缩包）
+export interface MangaChapterResponse {
+	success: boolean;
+	video_id: number;
+	title: string;
+	path: string;
+	size_bytes: number;
+	page_count: number;
+	pages: MangaChapterPage[];
 }
 
 // 单个视频响应类型
@@ -287,7 +552,7 @@ export interface AddVideoSourceRequest {
 	download_charge_videos?: boolean; // 是否下载充电视频（默认true）
 	download_danmaku?: boolean; // 是否下载弹幕（默认true）
 	download_subtitle?: boolean; // 是否下载字幕（默认true）
-	download_ai_subtitle?: boolean; // 是否下载 B 站 AI 字幕（默认true）
+	download_ai_subtitle?: boolean; // 是否下载 B 站 AI 字幕（默认 true）；外部源忽略该字段
 	ai_subtitle_language?: string; // AI 字幕优先语言（默认 zh-CN）
 	use_dynamic_api?: boolean; // 投稿源：是否使用动态API
 	ai_rename?: boolean; // 是否启用AI重命名（默认false）
@@ -332,12 +597,17 @@ export interface ConfigResponse {
 	collection_unified_name?: string;
 	time_format: string;
 	interval: number;
+	// 暂停自动扫描的平台（bilibili/youtube/douyin/tiktok），空数组 = 全部监控中
+	paused_scan_platforms: string[];
 	nfo_time_type: string;
 	nfo_include_genre: boolean;
 	parallel_download_enabled: boolean;
 	parallel_download_threads: number;
 	parallel_download_use_aria2: boolean;
+	parallel_download_googlevideo_max_connections?: number;
 	split_chapters_after_download?: boolean;
+	proxy?: string;
+	youtube_proxy?: string;
 	// 新增视频质量设置
 	video_max_quality?: string;
 	video_min_quality?: string;
@@ -348,6 +618,7 @@ export interface ConfigResponse {
 	no_dolby_audio?: boolean;
 	no_hdr?: boolean;
 	no_hires?: boolean;
+	prefer_douyin_original?: boolean;
 	// 新增弹幕设置
 	danmaku_duration?: number;
 	danmaku_font?: string;
@@ -415,6 +686,14 @@ export interface ConfigResponse {
 	aria2_health_check_interval?: number;
 	// 多P视频目录结构配置
 	multi_page_use_season_structure?: boolean;
+	// 结构变化时自动整理已下载分页
+	auto_reorganize_pages?: boolean;
+	// 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
+	filename_strict_cleaning?: boolean;
+	download_staging_dir?: string;
+	// 历史下载暂存目录（切换暂存目录后遗留的旧目录）
+	download_staging_previous_dirs?: string[];
+	download_staging_auto_dirs?: string[];
 	// 合集目录结构配置
 	collection_use_season_structure?: boolean;
 	// 番剧目录结构配置
@@ -436,6 +715,10 @@ export interface ConfigResponse {
 	collection_quick_subscribe_path?: string;
 	submission_quick_subscribe_path?: string;
 	bangumi_quick_subscribe_path?: string;
+	pugv_quick_subscribe_path?: string;
+	manga_quick_subscribe_path?: string;
+	// 平台 × 订阅类型路径模板（key 形如 `youtube:channel`；缺失时 B 站回退上面 6 个旧字段）
+	quick_subscribe_paths?: Record<string, string>;
 	// ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
 	ffmpeg_path?: string;
 	// 风控验证配置
@@ -515,12 +798,16 @@ export interface UpdateConfigRequest {
 	collection_unified_name?: string;
 	time_format?: string;
 	interval?: number;
+	paused_scan_platforms?: string[];
 	nfo_time_type?: string;
 	nfo_include_genre?: boolean;
 	parallel_download_enabled?: boolean;
 	parallel_download_threads?: number;
 	parallel_download_use_aria2?: boolean;
+	parallel_download_googlevideo_max_connections?: number;
 	split_chapters_after_download?: boolean;
+	proxy?: string;
+	youtube_proxy?: string;
 	// 新增视频质量设置
 	video_max_quality?: string;
 	video_min_quality?: string;
@@ -531,6 +818,7 @@ export interface UpdateConfigRequest {
 	no_dolby_audio?: boolean;
 	no_hdr?: boolean;
 	no_hires?: boolean;
+	prefer_douyin_original?: boolean;
 	// 新增弹幕设置
 	danmaku_duration?: number;
 	danmaku_font?: string;
@@ -598,6 +886,11 @@ export interface UpdateConfigRequest {
 	aria2_health_check_interval?: number;
 	// 多P视频目录结构配置
 	multi_page_use_season_structure?: boolean;
+	// 结构变化时自动整理已下载分页
+	auto_reorganize_pages?: boolean;
+	// 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
+	filename_strict_cleaning?: boolean;
+	download_staging_dir?: string;
 	// 合集目录结构配置
 	collection_use_season_structure?: boolean;
 	// 番剧目录结构配置
@@ -609,6 +902,10 @@ export interface UpdateConfigRequest {
 	collection_quick_subscribe_path?: string;
 	submission_quick_subscribe_path?: string;
 	bangumi_quick_subscribe_path?: string;
+	pugv_quick_subscribe_path?: string;
+	manga_quick_subscribe_path?: string;
+	// 平台 × 订阅类型路径模板（key 形如 `youtube:channel`；缺失时 B 站回退上面 6 个旧字段）
+	quick_subscribe_paths?: Record<string, string>;
 	// ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
 	ffmpeg_path?: string;
 	// 风控验证配置
@@ -675,6 +972,10 @@ export interface SearchResultItem {
 	play?: number;
 	danmaku?: number;
 	follower?: number; // 粉丝数（UP主搜索结果）
+	youtube_url?: string;
+	channel_id?: string;
+	/** 漫画搜索结果携带的 comic_id（result_type === 'manga'） */
+	manga_comic_id?: string;
 }
 
 // 搜索响应类型
@@ -727,7 +1028,14 @@ export interface UserCollectionsResponse {
 }
 
 // 视频分类类型
-export type VideoCategory = 'collection' | 'favorite' | 'submission' | 'watch_later' | 'bangumi';
+export type VideoCategory =
+	| 'collection'
+	| 'favorite'
+	| 'submission'
+	| 'watch_later'
+	| 'bangumi'
+	| 'pugv'
+	| 'manga';
 
 // 番剧季度信息类型
 export interface BangumiSeasonInfo {
@@ -744,6 +1052,60 @@ export interface BangumiSeasonInfo {
 export interface BangumiSeasonsResponse {
 	success: boolean;
 	data: BangumiSeasonInfo[];
+}
+
+// 讲师（UP 主）名下的一门课程
+export interface PugvCourseItem {
+	season_id: string;
+	title: string;
+	cover?: string | null;
+	/** 课时数 */
+	episode_count?: number | null;
+	/** 课程列表里的进度文案，例如「已更新479课时」 */
+	status?: string | null;
+	subtitle?: string | null;
+}
+
+// 讲师（UP 主）名下全部课程响应类型
+export interface PugvUpCoursesResponse {
+	success: boolean;
+	up_id: string;
+	data: PugvCourseItem[];
+}
+
+// 哔哩哔哩漫画作品信息（添加漫画源时自动填名）
+export interface MangaComicResponse {
+	success: boolean;
+	comic_id: string;
+	title: string;
+	author: string;
+	cover: string;
+	intro: string;
+	/** 章节总数 */
+	episode_count: number;
+	is_finish: boolean;
+}
+
+// 哔哩哔哩漫画关键词搜索结果
+export interface MangaSearchResult {
+	comic_id: string;
+	title: string;
+	author: string;
+	cover: string;
+	/** 题材标签 */
+	styles: string[];
+	is_finish: boolean;
+	/** 站点详情页链接 */
+	url: string;
+}
+
+export interface MangaSearchResponse {
+	success: boolean;
+	keyword: string;
+	page: number;
+	/** 本页之后是否还有更多结果 */
+	has_more: boolean;
+	results: MangaSearchResult[];
 }
 
 // 番剧源选项（用于合并选择）
@@ -806,6 +1168,17 @@ export interface QueueInfo {
 	tasks: QueueTaskInfo[];
 }
 
+// AI 批量重命名响应类型
+export interface BatchRenameResponse {
+	success: boolean;
+	renamed_count: number;
+	skipped_count: number;
+	failed_count: number;
+	message: string;
+	// 后端改成任务队列后：true 表示任务只是加入队列，真正的重命名在后台执行
+	queued?: boolean;
+}
+
 // 配置队列信息类型
 export interface ConfigQueueInfo {
 	update_length: number;
@@ -822,6 +1195,7 @@ export interface QueueStatusResponse {
 	video_delete_queue: QueueInfo;
 	add_queue: QueueInfo;
 	danmaku_queue: QueueInfo;
+	ai_rename_queue: QueueInfo;
 	config_queue: ConfigQueueInfo;
 }
 
@@ -1086,6 +1460,7 @@ export interface ValidateFavoriteResponse {
 export interface SubmissionVideoInfo {
 	title: string;
 	bvid: string;
+	author?: string;
 	description: string;
 	cover: string;
 	pubtime: string;
@@ -1116,13 +1491,60 @@ export interface DashBoardResponse {
 	enabled_collections: number;
 	enabled_submissions: number;
 	enabled_bangumi: number;
+	/** 已启用的课程（pugv）源数量 */
+	enabled_pugv: number;
+	/** 已启用的漫画源数量 */
+	enabled_manga: number;
 	enable_watch_later: boolean;
 	total_favorites: number;
 	total_collections: number;
 	total_submissions: number;
 	total_bangumi: number;
+	/** 课程（pugv）源总数 */
+	total_pugv: number;
+	/** 漫画源总数 */
+	total_manga: number;
 	total_watch_later: number;
+	enabled_youtube_sources: number;
+	total_youtube_sources: number;
+	enabled_douyin_sources: number;
+	total_douyin_sources: number;
+	enabled_douyin_authors: number;
+	total_douyin_authors: number;
+	enabled_douyin_liked: number;
+	total_douyin_liked: number;
+	enabled_douyin_collections: number;
+	total_douyin_collections: number;
+	enabled_douyin_watch_later: number;
+	total_douyin_watch_later: number;
+	enabled_douyin_theaters: number;
+	total_douyin_theaters: number;
+	enabled_douyin_series: number;
+	total_douyin_series: number;
+	enabled_douyin_mixes: number;
+	total_douyin_mixes: number;
+	enabled_tiktok_sources: number;
+	total_tiktok_sources: number;
+	enabled_tiktok_authors: number;
+	total_tiktok_authors: number;
+	enabled_tiktok_liked: number;
+	total_tiktok_liked: number;
+	enabled_tiktok_collections: number;
+	total_tiktok_collections: number;
+	enabled_youtube_subscriptions: number;
+	total_youtube_subscriptions: number;
+	enabled_youtube_channels: number;
+	total_youtube_channels: number;
+	enabled_youtube_playlists: number;
+	total_youtube_playlists: number;
+	enabled_youtube_liked: number;
+	total_youtube_liked: number;
+	enabled_youtube_watch_later: number;
+	total_youtube_watch_later: number;
 	videos_by_day: DayCountPair[];
+	youtube_videos_by_day: DayCountPair[];
+	douyin_videos_by_day: DayCountPair[];
+	tiktok_videos_by_day: DayCountPair[];
 	monitoring_status: MonitoringStatus;
 }
 
@@ -1161,6 +1583,20 @@ export interface TaskStatus {
 	next_run?: string;
 }
 
+// 首页「正在下载」实时进度
+export interface DownloadProgressItem {
+	key: string;
+	platform: 'bilibili' | 'youtube' | 'douyin' | 'tiktok';
+	title: string;
+	phase: string;
+	file_name: string;
+	downloaded_bytes: number;
+	total_bytes: number;
+	speed_bps: number;
+	eta_seconds: number | null;
+	started_at: string;
+}
+
 // 首页最新入库
 export interface LatestIngestItem {
 	video_id: number;
@@ -1171,6 +1607,7 @@ export interface LatestIngestItem {
 	download_speed_bps: number | null;
 	status: 'success' | 'failed' | 'deleted' | 'pending';
 	series_name: string | null; // 番剧系列名称（从share_copy的《》中提取）
+	platform: 'bilibili' | 'youtube' | 'douyin' | 'tiktok'; // 视频平台
 }
 
 export interface LatestIngestResponse {
@@ -1186,4 +1623,79 @@ export interface BetaImageUpdateStatusResponse {
 	remote_pushed_at?: string;
 	checked_at?: string;
 	error?: string;
+}
+
+// 网络代理连通性测试结果
+export interface TestProxyResponse {
+	success: boolean;
+	latency_ms: number;
+	status?: number | null;
+	error?: string | null;
+}
+
+// ===== 数据库管理 =====
+
+export interface DatabaseTableStat {
+	table: string;
+	rows: number;
+	label: string;
+}
+
+export interface DatabaseStatusCount {
+	status: string;
+	count: number;
+}
+
+export interface DatabaseStatusResponse {
+	path: string;
+	db_size_bytes: number;
+	wal_size_bytes: number;
+	reclaimable_bytes: number;
+	tables: DatabaseTableStat[];
+	youtube_video_status: DatabaseStatusCount[];
+}
+
+export type DatabaseMaintenanceAction =
+	| 'clear_image_cache'
+	| 'clear_ai_history'
+	| 'clear_queue_history'
+	| 'clean_orphans'
+	| 'vacuum'
+	| 'backup'
+	| 'clean_logs';
+
+export interface DatabaseMaintenanceResponse {
+	success: boolean;
+	message: string;
+	removed_rows?: number | null;
+	backup_path?: string | null;
+	backup_size_bytes?: number | null;
+	size_before_bytes?: number | null;
+	size_after_bytes?: number | null;
+}
+
+export interface DatabaseBackupInfo {
+	name: string;
+	path: string;
+	size_bytes: number;
+	created_at: string;
+	is_import: boolean;
+}
+
+export interface DatabaseBackupListResponse {
+	backups: DatabaseBackupInfo[];
+}
+
+export interface DatabaseRestoreResponse {
+	success: boolean;
+	message: string;
+	backup_name?: string | null;
+	restart_required: boolean;
+}
+
+// 清理下载暂存残留响应
+export interface StagingCleanupResponse {
+	removed_files: number;
+	removed_bytes: number;
+	cleaned_roots: string[];
 }

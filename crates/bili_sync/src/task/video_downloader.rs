@@ -15,10 +15,11 @@ use crate::task::TASK_CONTROLLER;
 use crate::unified_downloader::UnifiedDownloader;
 use crate::utils::file_logger;
 use crate::utils::live_updates::notify_video_sources_changed;
+use crate::utils::notification::SourceScanResult;
 use crate::utils::scan_collector::ScanCollector;
 use crate::utils::scan_id_tracker::{
-    get_last_scanned_ids, group_sources_by_new_old, update_last_scanned_ids, LastScannedIds, MaxIdRecorder, SourceType,
-    VideoSourceWithId,
+    get_last_scanned_ids, group_sources_by_new_old, update_last_scanned_ids, LastScannedIds, MaxIdRecorder,
+    SourceScanState, SourceType, VideoSourceWithId,
 };
 use crate::utils::time_format::{now_naive, now_standard_string, parse_time_string, STANDARD_TIME_FORMAT};
 use crate::workflow::process_video_source;
@@ -40,8 +41,40 @@ fn is_submission_lookup_retryable_error(err: &anyhow::Error) -> bool {
     )
 }
 
-fn submission_scan_strategy_enabled(config: &Config) -> bool {
+fn scan_strategy_enabled(config: &Config) -> bool {
     config.submission_scan_strategy.batch_size > 0 || config.submission_scan_strategy.adaptive_enabled
+}
+
+fn scan_strategy_applies_to(source_type: SourceType) -> bool {
+    matches!(
+        source_type,
+        SourceType::Collection | SourceType::Favorite | SourceType::Submission
+    )
+}
+
+fn source_type_label(source_type: SourceType) -> &'static str {
+    match source_type {
+        SourceType::Collection => "合集",
+        SourceType::Favorite => "收藏夹",
+        SourceType::Submission => "UP主投稿",
+        SourceType::WatchLater => "稍后再看",
+        SourceType::Bangumi => "番剧",
+        SourceType::Pugv => "课程",
+        SourceType::Manga => "漫画",
+    }
+}
+
+/// 扫描源类型对应的数据库 source_type 字符串（与删除接口、`delete_video_source_record_exists` 一致）。
+fn source_type_storage_key(source_type: SourceType) -> &'static str {
+    match source_type {
+        SourceType::Collection => "collection",
+        SourceType::Favorite => "favorite",
+        SourceType::Submission => "submission",
+        SourceType::WatchLater => "watch_later",
+        SourceType::Bangumi => "bangumi",
+        SourceType::Pugv => "pugv",
+        SourceType::Manga => "manga",
+    }
 }
 
 fn parse_time_or_min(time_str: Option<&str>) -> NaiveDateTime {
@@ -136,8 +169,118 @@ fn calc_submission_next_delay_secs(base_interval_secs: u64, streak: i32, max_hou
     let multipliers: [u64; 5] = [1, 3, 9, 36, 72];
     let idx = (streak.max(0) as usize).min(multipliers.len() - 1);
     let delay = base_interval_secs.saturating_mul(multipliers[idx]);
-    let cap = max_hours.max(1).min(168).saturating_mul(3600);
+    let cap = max_hours.clamp(1, 168).saturating_mul(3600);
     delay.min(cap).max(base_interval_secs)
+}
+
+fn calc_scan_state(
+    current_streak: i32,
+    new_video_count: Option<usize>,
+    is_risk_control: bool,
+    config: &Config,
+) -> (String, i32) {
+    let now = now_naive();
+    let base_interval_secs = config.interval;
+    let max_hours = config.submission_scan_strategy.adaptive_max_hours;
+
+    let (next_dt, new_streak) = if is_risk_control {
+        let delay = calc_submission_next_delay_secs(base_interval_secs, 1, max_hours);
+        (now + Duration::seconds(delay as i64), current_streak)
+    } else if let Some(new_video_count) = new_video_count {
+        if new_video_count > 0 {
+            (now + Duration::seconds(base_interval_secs as i64), 0)
+        } else {
+            let streak = current_streak.saturating_add(1);
+            let delay = calc_submission_next_delay_secs(base_interval_secs, streak, max_hours);
+            (now + Duration::seconds(delay as i64), streak)
+        }
+    } else {
+        (now + Duration::seconds(base_interval_secs as i64), current_streak)
+    };
+
+    (next_dt.format(STANDARD_TIME_FORMAT).to_string(), new_streak)
+}
+
+fn update_collection_or_favorite_scan_state(
+    last_scanned_ids: &mut LastScannedIds,
+    source: &VideoSourceWithId,
+    new_video_count: Option<usize>,
+    is_risk_control: bool,
+    config: &Config,
+) {
+    if !scan_strategy_enabled(config) || !matches!(source.source_type, SourceType::Collection | SourceType::Favorite) {
+        return;
+    }
+
+    let current = last_scanned_ids
+        .source_scan_state(source.source_type, source.id)
+        .cloned()
+        .unwrap_or_default();
+    let (next_scan_at, no_update_streak) =
+        calc_scan_state(current.no_update_streak, new_video_count, is_risk_control, config);
+
+    last_scanned_ids.set_source_scan_state(
+        source.source_type,
+        source.id,
+        SourceScanState {
+            last_scan_at: Some(now_standard_string()),
+            next_scan_at: Some(next_scan_at),
+            no_update_streak,
+        },
+    );
+}
+
+struct RoundSourceSelection {
+    sources: Vec<VideoSourceWithId>,
+    eligible_total: usize,
+    eligible_selected: usize,
+}
+
+fn select_sources_for_round(
+    new_sources: Vec<VideoSourceWithId>,
+    old_sources: Vec<VideoSourceWithId>,
+    batch_size: usize,
+) -> RoundSourceSelection {
+    let mut new_eligible = Vec::new();
+    let mut new_regular = Vec::new();
+    let mut old_eligible = Vec::new();
+    let mut old_regular = Vec::new();
+
+    for source in new_sources {
+        if scan_strategy_applies_to(source.source_type) {
+            new_eligible.push(source);
+        } else {
+            new_regular.push(source);
+        }
+    }
+    for source in old_sources {
+        if scan_strategy_applies_to(source.source_type) {
+            old_eligible.push(source);
+        } else {
+            old_regular.push(source);
+        }
+    }
+
+    new_eligible.sort_by_key(|source| source.id);
+    // 最久未扫描的源优先。新源没有 last_scan_at，已在上面单独优先。
+    old_eligible.sort_by_key(|source| (parse_time_or_min(source.last_scan_at.as_deref()), source.id));
+
+    let eligible_total = new_eligible.len() + old_eligible.len();
+    let mut selected = new_eligible;
+    selected.extend(old_eligible);
+    if batch_size > 0 {
+        selected.truncate(batch_size);
+    }
+    let eligible_selected = selected.len();
+
+    selected.extend(new_regular);
+    selected.extend(old_regular);
+
+    RoundSourceSelection {
+        sources: selected,
+        eligible_total,
+        eligible_selected,
+    }
 }
 
 async fn update_submission_scan_state_success(
@@ -446,14 +589,39 @@ async fn try_disable_empty_watch_later_source(
 async fn load_video_sources_from_db(
     config: &Config,
     connection: &Arc<DatabaseConnection>,
+    last_scanned_ids: &LastScannedIds,
 ) -> Result<Vec<VideoSourceWithId>, Box<dyn std::error::Error + Send + Sync>> {
     let mut video_sources = Vec::new();
+    let strategy_enabled = scan_strategy_enabled(config);
 
     // 加载合集源（只加载启用的）
-    let collections = entities::collection::Entity::find()
+    let mut collections = entities::collection::Entity::find()
         .filter(entities::collection::Column::Enabled.eq(true))
         .all(connection.as_ref())
         .await?;
+
+    if strategy_enabled {
+        let now = now_naive();
+        if config.submission_scan_strategy.adaptive_enabled {
+            collections.retain(|collection| {
+                last_scanned_ids
+                    .source_scan_state(SourceType::Collection, collection.id)
+                    .and_then(|state| state.next_scan_at.as_deref())
+                    .and_then(parse_time_string)
+                    .map(|next_scan_at| next_scan_at <= now)
+                    .unwrap_or(true)
+            });
+        }
+        collections.sort_by_key(|collection| {
+            let state = last_scanned_ids.source_scan_state(SourceType::Collection, collection.id);
+            let scan_time = if config.submission_scan_strategy.adaptive_enabled {
+                state.and_then(|state| state.next_scan_at.as_deref())
+            } else {
+                state.and_then(|state| state.last_scan_at.as_deref())
+            };
+            (parse_time_or_min(scan_time), collection.id)
+        });
+    }
 
     for collection in collections {
         // 创建拥有的CollectionItem来匹配现有的Args结构
@@ -474,14 +642,40 @@ async fn load_video_sources_from_db(
             args: Args::Collection { collection_item },
             path: PathBuf::from(collection.path),
             source_type: SourceType::Collection,
+            last_scan_at: last_scanned_ids
+                .source_scan_state(SourceType::Collection, collection.id)
+                .and_then(|state| state.last_scan_at.clone()),
         });
     }
 
     // 加载收藏夹源（只加载启用的）
-    let favorites = entities::favorite::Entity::find()
+    let mut favorites = entities::favorite::Entity::find()
         .filter(entities::favorite::Column::Enabled.eq(true))
         .all(connection.as_ref())
         .await?;
+
+    if strategy_enabled {
+        let now = now_naive();
+        if config.submission_scan_strategy.adaptive_enabled {
+            favorites.retain(|favorite| {
+                last_scanned_ids
+                    .source_scan_state(SourceType::Favorite, favorite.id)
+                    .and_then(|state| state.next_scan_at.as_deref())
+                    .and_then(parse_time_string)
+                    .map(|next_scan_at| next_scan_at <= now)
+                    .unwrap_or(true)
+            });
+        }
+        favorites.sort_by_key(|favorite| {
+            let state = last_scanned_ids.source_scan_state(SourceType::Favorite, favorite.id);
+            let scan_time = if config.submission_scan_strategy.adaptive_enabled {
+                state.and_then(|state| state.next_scan_at.as_deref())
+            } else {
+                state.and_then(|state| state.last_scan_at.as_deref())
+            };
+            (parse_time_or_min(scan_time), favorite.id)
+        });
+    }
 
     for favorite in favorites {
         let fid = favorite.f_id.to_string();
@@ -490,6 +684,9 @@ async fn load_video_sources_from_db(
             args: Args::Favorite { fid },
             path: PathBuf::from(favorite.path),
             source_type: SourceType::Favorite,
+            last_scan_at: last_scanned_ids
+                .source_scan_state(SourceType::Favorite, favorite.id)
+                .and_then(|state| state.last_scan_at.clone()),
         });
     }
 
@@ -499,8 +696,7 @@ async fn load_video_sources_from_db(
         .all(connection.as_ref())
         .await?;
 
-    if submission_scan_strategy_enabled(config) && !submissions.is_empty() {
-        let total_enabled_submissions = submissions.len();
+    if strategy_enabled && !submissions.is_empty() {
         let now = now_naive();
         let tracker = crate::bilibili::submission::SUBMISSION_PAGE_TRACKER.read().unwrap();
 
@@ -516,7 +712,11 @@ async fn load_video_sources_from_db(
             }
 
             if config.submission_scan_strategy.adaptive_enabled {
-                if let Some(next_scan_at) = submission.next_scan_at.as_deref() {
+                let next_scan_at = last_scanned_ids
+                    .source_scan_state(SourceType::Submission, submission.id)
+                    .and_then(|state| state.next_scan_at.as_deref())
+                    .or(submission.next_scan_at.as_deref());
+                if let Some(next_scan_at) = next_scan_at {
                     if let Some(next_dt) = parse_time_string(next_scan_at) {
                         if next_dt > now {
                             continue;
@@ -529,46 +729,40 @@ async fn load_video_sources_from_db(
         }
 
         if config.submission_scan_strategy.adaptive_enabled {
-            due.sort_by_key(|s| (parse_time_or_min(s.next_scan_at.as_deref()), s.id));
+            due.sort_by_key(|submission| {
+                let next_scan_at = last_scanned_ids
+                    .source_scan_state(SourceType::Submission, submission.id)
+                    .and_then(|state| state.next_scan_at.as_deref())
+                    .or(submission.next_scan_at.as_deref());
+                (parse_time_or_min(next_scan_at), submission.id)
+            });
         } else {
-            due.sort_by_key(|s| (parse_time_or_min(s.last_scan_at.as_deref()), s.id));
+            due.sort_by_key(|submission| {
+                let last_scan_at = last_scanned_ids
+                    .source_scan_state(SourceType::Submission, submission.id)
+                    .and_then(|state| state.last_scan_at.as_deref())
+                    .or(submission.last_scan_at.as_deref());
+                (parse_time_or_min(last_scan_at), submission.id)
+            });
         }
         checkpoint.sort_by_key(|s| s.id);
 
-        let mut selected = checkpoint;
-        selected.extend(due);
-
-        let batch_size = config.submission_scan_strategy.batch_size;
-        if batch_size > 0 && selected.len() > batch_size {
-            selected.truncate(batch_size);
-        }
-
-        let selected_count = selected.len();
-        submissions = selected;
-
-        if selected_count < total_enabled_submissions {
-            let batch_size_desc = if config.submission_scan_strategy.batch_size == 0 {
-                "不限".to_string()
-            } else {
-                config.submission_scan_strategy.batch_size.to_string()
-            };
-            info!(
-                "投稿源扫描策略生效：本轮扫描 {}/{} 个投稿源（每轮上限: {}，自适应: {}）",
-                selected_count,
-                total_enabled_submissions,
-                batch_size_desc,
-                config.submission_scan_strategy.adaptive_enabled
-            );
-        }
+        checkpoint.extend(due);
+        submissions = checkpoint;
     }
 
     for submission in submissions {
         let upper_id = submission.upper_id.to_string();
+        let last_scan_at = last_scanned_ids
+            .source_scan_state(SourceType::Submission, submission.id)
+            .and_then(|state| state.last_scan_at.clone())
+            .or(submission.last_scan_at);
         video_sources.push(VideoSourceWithId {
             id: submission.id,
             args: Args::Submission { upper_id },
             path: PathBuf::from(submission.path),
             source_type: SourceType::Submission,
+            last_scan_at,
         });
     }
 
@@ -584,6 +778,7 @@ async fn load_video_sources_from_db(
             args: Args::WatchLater,
             path: PathBuf::from(watch_later.path),
             source_type: SourceType::WatchLater,
+            last_scan_at: None,
         });
     }
 
@@ -604,6 +799,48 @@ async fn load_video_sources_from_db(
             },
             path: PathBuf::from(bangumi.path),
             source_type: SourceType::Bangumi,
+            last_scan_at: None,
+        });
+    }
+
+    // 加载课程（pugv）源（只加载启用的）
+    let pugv_sources = entities::video_source::Entity::find()
+        .filter(entities::video_source::Column::Type.eq(2))
+        .filter(entities::video_source::Column::Enabled.eq(true))
+        .all(connection.as_ref())
+        .await?;
+
+    for pugv in pugv_sources {
+        video_sources.push(VideoSourceWithId {
+            id: pugv.id,
+            args: Args::Pugv {
+                season_id: pugv.season_id,
+                ep_id: pugv.ep_id,
+            },
+            path: PathBuf::from(pugv.path),
+            source_type: SourceType::Pugv,
+            last_scan_at: None,
+        });
+    }
+
+    // 加载漫画源（只加载启用的）
+    let manga_sources = entities::video_source::Entity::find()
+        .filter(entities::video_source::Column::Type.eq(3))
+        .filter(entities::video_source::Column::Enabled.eq(true))
+        .all(connection.as_ref())
+        .await?;
+
+    for manga in manga_sources {
+        let Some(media_id) = manga.media_id.clone() else {
+            warn!("漫画源「{}」(ID: {}) 缺少 comic_id，跳过", manga.name, manga.id);
+            continue;
+        };
+        video_sources.push(VideoSourceWithId {
+            id: manga.id,
+            args: Args::Manga { media_id },
+            path: PathBuf::from(manga.path),
+            source_type: SourceType::Manga,
+            last_scan_at: None,
         });
     }
 
@@ -638,6 +875,20 @@ async fn count_all_video_sources(
         .count(connection.as_ref())
         .await?;
     total_count += bangumi_count as usize;
+
+    // 统计课程（pugv）源
+    let pugv_count = entities::video_source::Entity::find()
+        .filter(entities::video_source::Column::Type.eq(2))
+        .count(connection.as_ref())
+        .await?;
+    total_count += pugv_count as usize;
+
+    // 统计漫画源
+    let manga_count = entities::video_source::Entity::find()
+        .filter(entities::video_source::Column::Type.eq(3))
+        .count(connection.as_ref())
+        .await?;
+    total_count += manga_count as usize;
 
     Ok(total_count)
 }
@@ -679,6 +930,20 @@ async fn count_enabled_video_sources(
         .await?;
     total_count += bangumi_count as usize;
 
+    let pugv_count = entities::video_source::Entity::find()
+        .filter(entities::video_source::Column::Type.eq(2))
+        .filter(entities::video_source::Column::Enabled.eq(true))
+        .count(connection.as_ref())
+        .await?;
+    total_count += pugv_count as usize;
+
+    let manga_count = entities::video_source::Entity::find()
+        .filter(entities::video_source::Column::Type.eq(3))
+        .filter(entities::video_source::Column::Enabled.eq(true))
+        .count(connection.as_ref())
+        .await?;
+    total_count += manga_count as usize;
+
     Ok(total_count)
 }
 
@@ -697,6 +962,102 @@ async fn init_all_sources(
     // 这些初始化函数可能需要修改以适应新的架构
 
     Ok(())
+}
+
+/// 单个平台的扫描汇总（日志里要写平台名，不能笼统写成「外源」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlatformScanTotals {
+    /// 平台名，与「扫描完成」推送里的标签一致（抖音 / YouTube / TikTok）。
+    label: String,
+    /// 该平台本轮扫描成功的源数量。
+    sources: usize,
+    /// 该平台本轮新增的作品（视频/图文）数量。
+    new_videos: usize,
+}
+
+/// YouTube/抖音/TikTok 本轮扫描结果的汇总，按平台分开记账。
+///
+/// 每轮的扫描日志与「扫描完成」推送共用这份口径：只统计扫描成功的源，
+/// 扫描失败的源另有单独告警，不混进这里的数字。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ExternalScanTotals {
+    /// 本轮扫描成功的外源数量。
+    sources: usize,
+    /// 本轮外源新增的作品（视频/图文）数量。
+    new_videos: usize,
+    /// 本轮扫到新作品的外源数量。
+    sources_with_new_content: usize,
+    /// 按平台拆分的结果，顺序与扫描顺序一致。
+    platforms: Vec<PlatformScanTotals>,
+}
+
+impl ExternalScanTotals {
+    fn from_results(results: &[SourceScanResult]) -> Self {
+        let mut platforms: Vec<PlatformScanTotals> = Vec::new();
+        for result in results {
+            let new_videos = result.new_videos.len();
+            match platforms
+                .iter_mut()
+                .find(|platform| platform.label == result.source_type)
+            {
+                Some(platform) => {
+                    platform.sources += 1;
+                    platform.new_videos += new_videos;
+                }
+                None => platforms.push(PlatformScanTotals {
+                    label: result.source_type.clone(),
+                    sources: 1,
+                    new_videos,
+                }),
+            }
+        }
+        Self {
+            sources: results.len(),
+            new_videos: results.iter().map(|result| result.new_videos.len()).sum(),
+            sources_with_new_content: results.iter().filter(|result| !result.new_videos.is_empty()).count(),
+            platforms,
+        }
+    }
+
+    /// 来源构成文本，例如 `B站 15 + 抖音 7 + YouTube 2`。
+    fn source_breakdown(&self, bilibili_sources: usize) -> String {
+        let mut parts = vec![format!("B站 {bilibili_sources}")];
+        parts.extend(
+            self.platforms
+                .iter()
+                .map(|platform| format!("{} {}", platform.label, platform.sources)),
+        );
+        parts.join(" + ")
+    }
+
+    /// 平台构成文本（不含 B 站），例如 `抖音 7、YouTube 2`。
+    fn platform_breakdown(&self) -> String {
+        self.platforms
+            .iter()
+            .map(|platform| format!("{} {}", platform.label, platform.sources))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    /// 新增作品文本（B 站与各平台分开列），例如 `B站 1 个、抖音 2 个`；
+    /// 整轮没有新增时是 `无`。B 站数量直接取本轮推送用的那份统计，保证两边一致。
+    fn new_video_breakdown(&self, bilibili_new_videos: usize) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if bilibili_new_videos > 0 {
+            parts.push(format!("B站 {bilibili_new_videos} 个"));
+        }
+        parts.extend(
+            self.platforms
+                .iter()
+                .filter(|platform| platform.new_videos > 0)
+                .map(|platform| format!("{} {} 个", platform.label, platform.new_videos)),
+        );
+        if parts.is_empty() {
+            "无".to_string()
+        } else {
+            parts.join("、")
+        }
+    }
 }
 
 /// 启动周期下载视频的任务
@@ -743,12 +1104,28 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
         // ========== 扫描任务阶段 ==========
         // 注意：在此阶段不应该中断任务，即使配置更新了也要等待当前扫描完成
 
+        // 队列中的配置操作优先于本轮扫描执行：
+        // - 扫描期间用户改配置会先入队，不能等到本轮扫描结束后才生效；
+        // - 停止/刷新时也可能留下 pending 配置任务，下一轮开始前必须先清掉。
+        match crate::task::process_config_tasks(connection.clone()).await {
+            Ok(count) if count > 0 => {
+                info!("扫描前优先执行了 {} 个暂存的配置任务", count);
+            }
+            Ok(_) => {}
+            Err(e) => error!("扫描前处理配置任务队列失败: {:#}", e),
+        }
+
         // 检查是否需要暂停扫描任务
         if TASK_CONTROLLER.is_paused() {
             debug!("定时扫描任务已暂停，等待恢复...");
             TASK_CONTROLLER.wait_if_paused().await;
             info!("定时扫描任务已恢复");
         }
+
+        // 整轮扫描活动保护：从本轮开始一直到扫描后处理结束都视为「扫描中」，
+        // 覆盖外源扫描与 B 站扫描之间的 set_scanning(false) 空窗，以及扫描结束后的后处理阶段。
+        // 释放由 guard 自动完成；后面的 continue 路径同样会触发 Drop，不会遗留状态。
+        let round_active_guard = TASK_CONTROLLER.round_active_guard();
 
         // 每轮开始时轮转日志文件，便于排查问题
         file_logger::rotate_log_files_for_new_round();
@@ -759,20 +1136,74 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
         // 使用直接连接
         let optimized_connection = connection.clone();
 
+        // B 站和 YouTube 共用同一个 UnifiedDownloader 实例。YouTube 仅使用
+        // yt-dlp 解析媒体直链，文件下载、分片、aria2 选择和 ffmpeg 合并均走原链路。
+        let shared_downloader = if let Some(existing) = TASK_CONTROLLER.get_downloader().await {
+            existing
+        } else {
+            let downloader = UnifiedDownloader::new_smart(bili_client.client.clone()).await;
+            let arc = std::sync::Arc::new(downloader);
+            TASK_CONTROLLER.set_downloader(Some(arc.clone())).await;
+            arc
+        };
+        TASK_CONTROLLER.set_scanning(true);
+        crate::utils::task_notifier::TASK_STATUS_NOTIFIER.set_running();
+        let youtube_result = crate::youtube::process_scheduled_sources(
+            optimized_connection.as_ref(),
+            shared_downloader,
+            config.concurrent_limit.video,
+            &config.paused_scan_platforms,
+        )
+        .await;
+        TASK_CONTROLLER.set_scanning(false);
+        crate::utils::task_notifier::TASK_STATUS_NOTIFIER.set_finished();
+        // 外源（YouTube/抖音/TikTok）本轮扫描结果：稍后与 B 站源合并进「扫描完成」推送。
+        let external_scan_results = match youtube_result {
+            Ok(results) => results,
+            Err(error) => {
+                warn!(error = %error, "执行 YouTube 视频源扫描/下载失败");
+                Vec::new()
+            }
+        };
+
+        // 外源汇总口径：日志与「扫描完成」推送共用同一份计数，
+        // 避免每轮日志只报 B 站源、看不出外源扫到了什么。
+        let external_totals = ExternalScanTotals::from_results(&external_scan_results);
+
         // 重新初始化所有视频源（确保源初始化是幂等的）
         if let Err(e) = init_all_sources(&config, &optimized_connection).await {
             error!("重新初始化视频源失败: {}", e);
             // 即使初始化失败，也继续使用现有配置进行下载
         }
 
+        // 扫描游标同时保存合集/收藏夹的轮转和自适应状态，必须先于源加载读取。
+        let mut last_scanned_ids = match get_last_scanned_ids(&optimized_connection).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!("获取最后扫描ID记录失败，将所有源视为旧源: {}", e);
+                LastScannedIds::default()
+            }
+        };
+
         // 从数据库加载视频源，而不是从配置文件
-        let enabled_sources = match load_video_sources_from_db(&config, &optimized_connection).await {
+        let enabled_sources = match load_video_sources_from_db(&config, &optimized_connection, &last_scanned_ids).await
+        {
             Ok(sources) => sources,
             Err(e) => {
                 error!("从数据库加载视频源失败: {}", e);
                 continue;
             }
         };
+        let strategy_candidate_count = enabled_sources
+            .iter()
+            .filter(|source| scan_strategy_applies_to(source.source_type))
+            .count();
+        if !scan_strategy_enabled(&config) && strategy_candidate_count >= 40 {
+            warn!(
+                "检测到 {} 个合集/收藏夹/投稿源，但扫描优化未启用；源多时建议在视频源页设置每轮扫描上限（可从 20~40 开始），否则容易触发 B站 -352 风控",
+                strategy_candidate_count
+            );
+        }
 
         // 统计总的视频源数量（包括禁用的）
         let total_sources_count = match count_all_video_sources(&optimized_connection).await {
@@ -794,16 +1225,70 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
         let deferred_sources_count = enabled_sources_total.saturating_sub(due_sources_count);
         let disabled_sources_count = total_sources_count.saturating_sub(enabled_sources_total);
 
-        if deferred_sources_count > 0 || disabled_sources_count > 0 {
+        // 外源（YouTube/抖音/TikTok）不在 `video_source` 表里，按平台分别统计。
+        // 否则只挂外源的部署会看到「共 7 个视频源（启用: 0，禁用: 7）」，像是所有源都被禁用了。
+        // 只报平台维度的数量，不列具体源名（源名在各自平台的扫描日志里已经有了）。
+        let external_sources = bili_sync_entity::youtube_source::Entity::find()
+            .all(optimized_connection.as_ref())
+            .await
+            .unwrap_or_default();
+        let mut external_parts: Vec<String> = Vec::new();
+        for (key, label) in [
+            (crate::config::SCAN_PLATFORM_YOUTUBE, "YouTube"),
+            (crate::config::SCAN_PLATFORM_DOUYIN, "抖音"),
+            (crate::config::SCAN_PLATFORM_TIKTOK, "TikTok"),
+        ] {
+            let group: Vec<&bili_sync_entity::youtube_source::Model> = external_sources
+                .iter()
+                .filter(|source| crate::youtube::source_platform_label(source) == label)
+                .collect();
+            let paused_note = paused_platform_note(config.is_scan_platform_paused(key));
+            if group.is_empty() {
+                if paused_note.is_empty() {
+                    external_parts.push(format!("{label} 0 个"));
+                } else {
+                    external_parts.push(format!("{label} 0 个（平台监控已暂停）"));
+                }
+                continue;
+            }
+            let enabled = group.iter().filter(|source| source.enabled).count();
+            external_parts.push(format!(
+                "{} {} 个（启用 {}，禁用 {}{}）",
+                label,
+                group.len(),
+                enabled,
+                group.len().saturating_sub(enabled),
+                paused_note
+            ));
+        }
+
+        if deferred_sources_count > 0 || disabled_sources_count > 0 || !external_sources.is_empty() {
+            let external_part = external_parts.join("；");
+            let bilibili_paused_note =
+                paused_platform_note(config.is_scan_platform_paused(crate::config::SCAN_PLATFORM_BILIBILI));
             info!(
-                "开始执行本轮视频下载任务，共 {} 个视频源（启用: {}，暂缓: {}，禁用: {}）",
-                total_sources_count, due_sources_count, deferred_sources_count, disabled_sources_count
+                "开始执行本轮视频下载任务：B站视频源 {} 个（启用 {}，暂缓 {}，禁用 {}{}）；{}",
+                total_sources_count,
+                due_sources_count,
+                deferred_sources_count,
+                disabled_sources_count,
+                bilibili_paused_note,
+                external_part
             );
         } else {
             info!("开始执行本轮视频下载任务，共 {} 个启用的视频源", due_sources_count);
         }
 
+        // 扫描收集器：收集 B 站源扫描结果，稍后与外源结果合并后统一推送，
+        // 保证「只挂外源」或「本轮没有启用 B 站源」的部署也能收到扫描完成通知。
+        let mut scan_collector = ScanCollector::new();
+
         'inner: {
+            // 平台监控开关：B站平台被暂停时，整轮跳过 B站源的扫描与下载（外源已在上面跑完）。
+            if config.is_scan_platform_paused(crate::config::SCAN_PLATFORM_BILIBILI) {
+                info!("B站平台监控已暂停，跳过 B站源扫描与下载");
+                break 'inner;
+            }
             // 如果没有启用的视频源，跳过扫描
             if due_sources_count == 0 {
                 debug!("没有启用的视频源，跳过本轮扫描");
@@ -908,17 +1393,16 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                 arc
             };
 
-            // 获取最后扫描的ID记录
-            let mut last_scanned_ids = match get_last_scanned_ids(&optimized_connection).await {
-                Ok(ids) => ids,
-                Err(e) => {
-                    warn!("获取最后扫描ID记录失败，将所有源视为旧源: {}", e);
-                    LastScannedIds::default()
-                }
-            };
-
             // 将视频源按新旧分组
-            let (new_sources, mut old_sources) = group_sources_by_new_old(enabled_sources.clone(), &last_scanned_ids);
+            let mut grouping_last_scanned_ids = last_scanned_ids.clone();
+            if scan_strategy_enabled(&config) {
+                // 分批扫描依赖 last_scan_at 轮转，不能再用旧的顺序游标跳过 ID 较小的源。
+                grouping_last_scanned_ids.last_processed_collection = None;
+                grouping_last_scanned_ids.last_processed_favorite = None;
+                grouping_last_scanned_ids.last_processed_submission = None;
+            }
+            let (new_sources, mut old_sources) =
+                group_sources_by_new_old(enabled_sources.clone(), &grouping_last_scanned_ids);
 
             // 兜底：如果由于扫描进度记录导致本轮“没有任何可扫描源”，自动重置 last_processed_* 并改为扫描全部源。
             // 典型场景：用户在“新源优先扫描”阶段暂停/恢复，多次切换后 last_processed_* 被推进到较大的 ID，
@@ -935,7 +1419,7 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             }
 
             if !new_sources.is_empty() {
-                info!("检测到 {} 个新添加的视频源，将优先扫描这些新源", new_sources.len());
+                info!("检测到 {} 个新添加的视频源，将优先纳入本轮扫描", new_sources.len());
 
                 // 显示新源的详细信息
                 for source in &new_sources {
@@ -945,18 +1429,33 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                         crate::adapter::Args::Submission { .. } => "UP主投稿",
                         crate::adapter::Args::WatchLater => "稍后观看",
                         crate::adapter::Args::Bangumi { .. } => "番剧",
+                        crate::adapter::Args::Pugv { .. } => "课程",
+                        crate::adapter::Args::Manga { .. } => "漫画",
                     };
                     debug!("  - {} (ID: {})", source_name, source.id);
                 }
             } else {
-                info!("未检测到新添加的视频源，将按顺序扫描所有 {} 个源", old_sources.len());
+                info!("未检测到新添加的视频源，本轮候选旧源 {} 个", old_sources.len());
             }
 
-            // 合并新旧源，新源在前
-            let ordered_sources = [new_sources, old_sources].concat();
-
-            // 初始化扫描收集器来统计本轮扫描结果
-            let mut scan_collector = ScanCollector::new();
+            let ordered_sources = if scan_strategy_enabled(&config) {
+                let selection =
+                    select_sources_for_round(new_sources, old_sources, config.submission_scan_strategy.batch_size);
+                info!(
+                    "B站源扫描策略生效：本轮扫描 {}/{} 个合集/收藏夹/投稿源（每轮上限: {}，自适应: {}）",
+                    selection.eligible_selected,
+                    selection.eligible_total,
+                    if config.submission_scan_strategy.batch_size == 0 {
+                        "不限".to_string()
+                    } else {
+                        config.submission_scan_strategy.batch_size.to_string()
+                    },
+                    config.submission_scan_strategy.adaptive_enabled
+                );
+                selection.sources
+            } else {
+                [new_sources, old_sources].concat()
+            };
 
             // 初始化ID记录器
             let mut max_id_recorder = MaxIdRecorder::new();
@@ -970,9 +1469,19 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             // 定期同步相关变量
             let mut _videos_since_last_sync = 0; // 自上次同步以来处理的视频数（保留以备将来使用）
 
-            for source in &ordered_sources {
+            for (source_index, source) in ordered_sources.iter().enumerate() {
                 let args = &source.args;
                 let path = &source.path;
+
+                info!(
+                    "开始扫描第 {}/{} 个视频源：{}（ID: {}，路径: {}，上次扫描: {}）",
+                    source_index + 1,
+                    ordered_sources.len(),
+                    source_type_label(source.source_type),
+                    source.id,
+                    source.path.display(),
+                    source.last_scan_at.as_deref().unwrap_or("从未")
+                );
 
                 // 在开始扫描当前源之前，保存上一个成功处理的源ID
                 if let Some(prev_source) = last_successful_source {
@@ -1000,6 +1509,35 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                     break;
                 }
 
+                // 扫描期间用户可能删除了这个源（删除任务要等本轮结束后才执行，或直删略晚于快照）。
+                // 处理前重查源行是否还在：已被删除就跳过，绝不能继续走 video_source_from / upsert
+                // 把已删源重新写回数据库。
+                match crate::api::handler::delete_video_source_record_exists(
+                    optimized_connection.as_ref(),
+                    source_type_storage_key(source.source_type),
+                    source.id,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        info!(
+                            "视频源「{}」(ID: {}) 已在扫描期间被删除，跳过本轮扫描",
+                            source_type_label(source.source_type),
+                            source.id
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "检查视频源「{}」(ID: {}) 是否存在失败，继续尝试扫描: {:#}",
+                            source_type_label(source.source_type),
+                            source.id,
+                            e
+                        );
+                    }
+                }
+
                 // 视频源间延迟处理（第一个源不延迟）
                 if !is_first_source {
                     let delay_seconds = match args {
@@ -1020,6 +1558,8 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                             crate::adapter::Args::Collection { .. } => "合集",
                             crate::adapter::Args::WatchLater => "稍后再看",
                             crate::adapter::Args::Bangumi { .. } => "番剧",
+                            crate::adapter::Args::Pugv { .. } => "课程",
+                            crate::adapter::Args::Manga { .. } => "漫画",
                         };
 
                         info!("处理下一个{}前延迟 {} 秒，避免触发风控...", source_type, delay_seconds);
@@ -1068,16 +1608,30 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                             sources_with_new_content += 1;
                         }
 
-                        if submission_scan_strategy_enabled(&config) && source.source_type == SourceType::Submission {
-                            if let Err(e) = update_submission_scan_state_success(
-                                &optimized_connection,
-                                source.id,
-                                new_video_count,
-                                &config,
-                            )
-                            .await
-                            {
-                                warn!("更新投稿源扫描状态失败 (ID: {}): {}", source.id, e);
+                        if scan_strategy_enabled(&config) {
+                            match source.source_type {
+                                SourceType::Submission => {
+                                    if let Err(e) = update_submission_scan_state_success(
+                                        &optimized_connection,
+                                        source.id,
+                                        new_video_count,
+                                        &config,
+                                    )
+                                    .await
+                                    {
+                                        warn!("更新投稿源扫描状态失败 (ID: {}): {}", source.id, e);
+                                    }
+                                }
+                                SourceType::Collection | SourceType::Favorite => {
+                                    update_collection_or_favorite_scan_state(
+                                        &mut last_scanned_ids,
+                                        source,
+                                        Some(new_video_count),
+                                        false,
+                                        &config,
+                                    );
+                                }
+                                _ => {}
                             }
                         }
 
@@ -1219,22 +1773,47 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                             }
                         }
 
-                        if submission_scan_strategy_enabled(&config) && source.source_type == SourceType::Submission {
+                        if scan_strategy_enabled(&config) {
                             let is_risk_control = classified_error.error_type == crate::error::ErrorType::RiskControl;
-                            if let Err(err) = update_submission_scan_state_error(
-                                &optimized_connection,
-                                source.id,
-                                is_risk_control,
-                                &config,
-                            )
-                            .await
-                            {
-                                warn!("更新投稿源扫描状态失败 (ID: {}): {}", source.id, err);
+                            match source.source_type {
+                                SourceType::Submission => {
+                                    if let Err(err) = update_submission_scan_state_error(
+                                        &optimized_connection,
+                                        source.id,
+                                        is_risk_control,
+                                        &config,
+                                    )
+                                    .await
+                                    {
+                                        warn!("更新投稿源扫描状态失败 (ID: {}): {}", source.id, err);
+                                    }
+                                }
+                                SourceType::Collection | SourceType::Favorite => {
+                                    update_collection_or_favorite_scan_state(
+                                        &mut last_scanned_ids,
+                                        source,
+                                        None,
+                                        is_risk_control,
+                                        &config,
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                         if classified_error.error_type == crate::error::ErrorType::RiskControl {
-                            error!("检测到风控，停止所有后续视频源的扫描: {}", classified_error.message);
-                            info!("触发风控的源(ID: {})未完成处理，下次扫描将重新处理该源", source.id);
+                            error!(
+                                "检测到风控，停止所有后续视频源的扫描: {}（触发源 ID: {}，类型: {}，路径: {}）",
+                                classified_error.message,
+                                source.id,
+                                source_type_label(source.source_type),
+                                source.path.display()
+                            );
+                            info!(
+                                "触发风控的源(ID: {}, 类型: {}, 路径: {})未完成处理，下一轮会按最久未扫描优先重新排队",
+                                source.id,
+                                source_type_label(source.source_type),
+                                source.path.display()
+                            );
                             is_interrupted = true;
                             break; // 跳出循环，停止处理剩余的视频源
                         }
@@ -1260,7 +1839,7 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             // 标记扫描结束
             TASK_CONTROLLER.set_scanning(false);
 
-            // 保存最后一个成功处理的源ID
+            // 保存最后一个成功处理的源ID和本轮合集/收藏夹扫描状态
             if let Some(final_source) = last_successful_source {
                 max_id_recorder.record(final_source.source_type, final_source.id);
                 max_id_recorder.merge_into(&mut last_scanned_ids);
@@ -1270,62 +1849,80 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                     debug!("本轮扫描完成所有源，重置处理ID以便下次从头开始循环");
                     last_scanned_ids.reset_all_processed_ids();
                 }
+            }
 
-                if let Err(e) = update_last_scanned_ids(&optimized_connection, &last_scanned_ids).await {
-                    warn!("保存最后源的扫描进度失败 (源ID: {}): {}", final_source.id, e);
-                } else {
-                    debug!(
-                        "已保存最后源的扫描进度 (源ID: {}, 类型: {:?})",
-                        final_source.id, final_source.source_type
-                    );
-                }
+            if let Err(e) = update_last_scanned_ids(&optimized_connection, &last_scanned_ids).await {
+                warn!("保存本轮扫描进度失败: {}", e);
+            } else {
+                debug!("已保存本轮扫描进度");
             }
 
             debug!("扫描完成，所有进度已保存");
 
             // mmap自动处理数据持久化，不需要手动同步
 
-            info!("本轮扫描完成 - 视频源数量: {}", ordered_sources.len());
+            // B 站源与外源共用一份汇总：本轮日志里的源数量、有新内容的源数量
+            // 都与后面的「扫描完成」推送口径一致，不再出现「日志说均无新内容、
+            // 实际外源已经扫到并下载了新作品」的矛盾。
+            let scanned_source_total = processed_sources + external_totals.sources;
+            let sources_with_new_content_total = sources_with_new_content + external_totals.sources_with_new_content;
 
-            // 生成扫描摘要并发送推送通知
-            let scan_summary = scan_collector.generate_summary();
-            if let Err(e) = crate::utils::notification::send_scan_notification(scan_summary).await {
-                warn!("发送扫描完成推送失败: {}", e);
-            }
+            info!(
+                "本轮扫描完成 - 视频源数量: {}（{}），新增作品: {}",
+                ordered_sources.len() + external_totals.sources,
+                external_totals.source_breakdown(ordered_sources.len()),
+                external_totals.new_video_breakdown(scan_collector.total_new_videos())
+            );
 
             // 标记任务状态为结束
             crate::utils::task_notifier::TASK_STATUS_NOTIFIER.set_finished();
 
             if processed_sources == ordered_sources.len() {
-                if sources_with_new_content > 0 {
+                if sources_with_new_content_total > 0 {
                     info!(
                         "本轮任务执行完毕，成功扫描 {} 个视频源，其中 {} 个源有新内容",
-                        processed_sources, sources_with_new_content
+                        scanned_source_total, sources_with_new_content_total
                     );
                 } else {
                     info!(
                         "本轮任务执行完毕，成功扫描 {} 个视频源（均无新内容）",
-                        processed_sources
+                        scanned_source_total
                     );
                 }
             } else if processed_sources > 0 {
-                if sources_with_new_content > 0 {
+                if sources_with_new_content_total > 0 {
                     info!(
                         "本轮任务执行完毕，成功扫描 {} 个视频源（其中 {} 个有新内容），{} 个源处理失败",
-                        processed_sources,
-                        sources_with_new_content,
+                        scanned_source_total,
+                        sources_with_new_content_total,
                         ordered_sources.len() - processed_sources
                     );
                 } else {
                     info!(
                         "本轮任务执行完毕，成功扫描 {} 个视频源（均无新内容），{} 个源处理失败",
-                        processed_sources,
+                        scanned_source_total,
                         ordered_sources.len() - processed_sources
                     );
                 }
+            } else if external_totals.sources > 0 {
+                warn!(
+                    "本轮任务执行完毕，B站 {} 个视频源均处理失败（{} 本轮扫描成功，详情见扫描推送）",
+                    ordered_sources.len(),
+                    external_totals.platform_breakdown()
+                );
             } else {
                 warn!("本轮任务执行完毕，所有 {} 个视频源均处理失败", ordered_sources.len());
             }
+        }
+
+        // 生成扫描摘要并发送推送通知：外源结果与 B 站源合并，
+        // 推送门槛（最少新增视频数）也按合并后的总数判断。
+        let mut scan_summary = scan_collector.generate_summary();
+        scan_summary.total_sources += external_totals.sources;
+        scan_summary.total_new_videos += external_totals.new_videos;
+        scan_summary.source_results.extend(external_scan_results);
+        if let Err(e) = crate::utils::notification::send_scan_notification(scan_summary).await {
+            warn!("发送扫描完成推送失败: {}", e);
         }
 
         // ========== 扫描后处理阶段 ==========
@@ -1357,10 +1954,18 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                 error!("处理弹幕刷新任务队列失败: {:#}", e);
             }
 
+            if let Err(e) = crate::task::process_ai_rename_history_tasks(connection.clone()).await {
+                error!("处理 AI 批量重命名任务队列失败: {:#}", e);
+            }
+
             // mmap自动处理数据持久化，不需要手动同步
         } else {
             debug!("任务已暂停，跳过后处理阶段");
         }
+
+        // 扫描后处理（含删除队列）已经结束，整轮扫描活动到此为止；
+        // 必须在这里释放，后面的等待阶段要允许新的删除请求直接处理/立即入队。
+        drop(round_active_guard);
 
         if TASK_CONTROLLER.take_just_resumed() {
             info!("检测到任务刷新信号，跳过等待并立即开始新一轮扫描");
@@ -1418,20 +2023,36 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             }
 
             // 显示剩余等待时间（只在较长等待时显示）
-            if remaining_time > 0 && remaining_time % 30 == 0 && remaining_time >= 30 {
+            if remaining_time > 0 && remaining_time.is_multiple_of(30) && remaining_time >= 30 {
                 debug!("距离下一轮扫描还有 {} 秒", remaining_time);
             }
         }
     }
 }
 
+/// 平台监控总览日志里追加的暂停说明；未暂停时返回空串，保持原有日志格式不变。
+fn paused_platform_note(paused: bool) -> &'static str {
+    if paused {
+        "，平台监控已暂停"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::notification::NewVideoInfo;
     use bili_sync_migration::MigratorTrait;
     use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
     use sea_orm::SqlxSqliteConnector;
     use std::fs;
+
+    #[test]
+    fn paused_platform_note_only_marks_paused_platforms() {
+        assert_eq!(paused_platform_note(true), "，平台监控已暂停");
+        assert_eq!(paused_platform_note(false), "");
+    }
 
     async fn create_test_db(prefix: &str) -> DatabaseConnection {
         let mut dir = std::env::temp_dir();
@@ -1455,6 +2076,154 @@ mod tests {
             .await
             .expect("应能完成测试数据库迁移");
         db
+    }
+
+    fn test_source(id: i32, source_type: SourceType, last_scan_at: Option<&str>) -> VideoSourceWithId {
+        let args = match source_type {
+            SourceType::Collection => Args::Collection {
+                collection_item: CollectionItem {
+                    mid: "1".to_string(),
+                    sid: id.to_string(),
+                    collection_type: CollectionType::Season,
+                },
+            },
+            SourceType::Favorite => Args::Favorite { fid: id.to_string() },
+            SourceType::Submission => Args::Submission {
+                upper_id: id.to_string(),
+            },
+            SourceType::WatchLater => Args::WatchLater,
+            SourceType::Bangumi | SourceType::Pugv | SourceType::Manga => {
+                panic!("测试辅助函数仅覆盖合集、收藏夹、投稿和稍后再看")
+            }
+        };
+
+        VideoSourceWithId {
+            id,
+            args,
+            path: PathBuf::from(format!("/tmp/test-source-{id}")),
+            source_type,
+            last_scan_at: last_scan_at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn round_selection_caps_collections_favorites_and_submissions_together() {
+        let old_sources = vec![
+            test_source(1, SourceType::Collection, Some("2026-11-01 10:00:00")),
+            test_source(2, SourceType::Collection, Some("2026-10-30 10:00:00")),
+            test_source(1, SourceType::Favorite, Some("2026-10-31 10:00:00")),
+            test_source(1, SourceType::Submission, Some("2026-11-02 10:00:00")),
+            test_source(1, SourceType::WatchLater, None),
+        ];
+
+        let selection = select_sources_for_round(Vec::new(), old_sources, 3);
+        let selected_types_and_ids = selection
+            .sources
+            .iter()
+            .map(|source| (source.source_type, source.id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(selection.eligible_total, 4);
+        assert_eq!(selection.eligible_selected, 3);
+        assert_eq!(
+            selected_types_and_ids,
+            vec![
+                (SourceType::Collection, 2),
+                (SourceType::Favorite, 1),
+                (SourceType::Collection, 1),
+                (SourceType::WatchLater, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn round_selection_keeps_new_sources_ahead_of_older_ones() {
+        let new_sources = vec![test_source(99, SourceType::Collection, None)];
+        let old_sources = vec![
+            test_source(1, SourceType::Collection, Some("2026-10-01 10:00:00")),
+            test_source(2, SourceType::Collection, Some("2026-10-02 10:00:00")),
+        ];
+
+        let selection = select_sources_for_round(new_sources, old_sources, 2);
+        let selected_ids = selection.sources.iter().map(|source| source.id).collect::<Vec<_>>();
+
+        assert_eq!(selected_ids, vec![99, 1]);
+    }
+
+    #[test]
+    fn collection_scan_state_updates_rotation_timestamp_and_backoff() {
+        let mut config = Config::default();
+        config.submission_scan_strategy.batch_size = 1;
+        let source = test_source(12, SourceType::Collection, None);
+        let mut last_scanned_ids = LastScannedIds::default();
+
+        update_collection_or_favorite_scan_state(&mut last_scanned_ids, &source, Some(0), false, &config);
+        let success_state = last_scanned_ids
+            .source_scan_state(SourceType::Collection, 12)
+            .expect("成功扫描后应写入状态");
+        assert!(success_state.last_scan_at.is_some());
+        assert!(success_state.next_scan_at.is_some());
+        assert_eq!(success_state.no_update_streak, 1);
+
+        update_collection_or_favorite_scan_state(&mut last_scanned_ids, &source, None, true, &config);
+        let risk_state = last_scanned_ids
+            .source_scan_state(SourceType::Collection, 12)
+            .expect("风控后应保留状态");
+        assert!(risk_state.last_scan_at.is_some());
+        assert!(risk_state.next_scan_at.is_some());
+    }
+
+    /// 每轮扫描日志与「扫描完成」推送共用外源汇总：源数量、有新内容的源数量、
+    /// 新增作品数量都必须覆盖外源，否则日志会出现「均无新内容」的假象。
+    #[test]
+    fn external_scan_totals_cover_all_platforms_for_round_summary() {
+        let video = |title: &str, url: &str| NewVideoInfo {
+            title: title.to_string(),
+            bvid: "7687945613371288975".to_string(),
+            pubtime: Some("20260921".to_string()),
+            episode_number: None,
+            video_id: None,
+            url: Some(url.to_string()),
+        };
+        let results = vec![
+            SourceScanResult {
+                source_type: "抖音".to_string(),
+                source_name: "001".to_string(),
+                new_videos: vec![
+                    video("小肚小肚", "https://www.douyin.com/video/1"),
+                    video("你饿不饿", "https://www.douyin.com/video/2"),
+                ],
+            },
+            SourceScanResult {
+                source_type: "YouTube".to_string(),
+                source_name: "HDR VISION".to_string(),
+                new_videos: Vec::new(),
+            },
+            SourceScanResult {
+                source_type: "抖音".to_string(),
+                source_name: "开心蛙蛙".to_string(),
+                new_videos: vec![video("第三批", "https://www.douyin.com/video/3")],
+            },
+        ];
+
+        let totals = ExternalScanTotals::from_results(&results);
+        assert_eq!(totals.sources, 3, "外源数量应包含没有新作品的源");
+        assert_eq!(totals.new_videos, 3, "新增作品数量应覆盖所有外源");
+        assert_eq!(totals.sources_with_new_content, 2, "两个抖音源都有新作品");
+        // 日志里必须写平台名，不能写成笼统的「外源」。
+        assert_eq!(totals.source_breakdown(15), "B站 15 + 抖音 2 + YouTube 1");
+        assert_eq!(totals.platform_breakdown(), "抖音 2、YouTube 1");
+        // 只有外源有新增时，B 站不占位。
+        assert_eq!(totals.new_video_breakdown(0), "抖音 3 个");
+        // B 站有新增时要一起列出来，否则日志会出现「新增作品: 无」却真的新增了的假象。
+        assert_eq!(totals.new_video_breakdown(1), "B站 1 个、抖音 3 个");
+        assert_eq!(totals.new_video_breakdown(2), "B站 2 个、抖音 3 个");
+
+        let empty = ExternalScanTotals::from_results(&[]);
+        assert_eq!(empty.sources, 0, "没有外源时应为 0");
+        assert_eq!(empty.source_breakdown(15), "B站 15", "没有外源时只写 B 站");
+        assert_eq!(empty.new_video_breakdown(0), "无", "整轮没有新增时写「无」");
+        assert_eq!(empty.new_video_breakdown(1), "B站 1 个", "只有 B 站有新增时写 B 站");
     }
 
     #[test]
@@ -1558,6 +2327,7 @@ mod tests {
             args: Args::WatchLater,
             path: PathBuf::from("/tmp/watch-later-1"),
             source_type: SourceType::WatchLater,
+            last_scan_at: None,
         };
         let err = anyhow::anyhow!("No videos found in watch later list");
 

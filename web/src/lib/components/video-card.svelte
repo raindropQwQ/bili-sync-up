@@ -8,6 +8,8 @@
 	import InfoIcon from '@lucide/svelte/icons/info';
 	import UserIcon from '@lucide/svelte/icons/user';
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import type { Pathname } from '$app/types';
 	import api from '$lib/api';
 	import * as Tooltip from '$lib/components/ui/tooltip/index.js';
 	import { toast } from 'svelte-sonner';
@@ -34,6 +36,23 @@
 	export let selectionMode: boolean = false; // 是否为选择模式
 	export let selected: boolean = false; // 是否被选中
 	export let onSelectionChange: ((videoId: number, selected: boolean) => void) | null = null; // 选择状态变化回调
+	export let resourceId: string | number | null = null; // 统一 API 资源 ID（外部平台使用 platform-{id}）
+
+	// 抖音短剧付费与 B 站充电视频是两套文案
+	$: isDouyin = /^douyin-/.test(String(resourceId ?? ''));
+	$: isTikTok = /^tiktok-/.test(String(resourceId ?? ''));
+	// 图集作品分两种：带原图的「图文」和只由视频段组成的「动态」（多段视频），
+	// 后者没有可查看的原图，用另一个徽标区分，避免看着像原图下载失败。
+	$: imagePostVideoOnly = Boolean(video.image_post_video_only);
+	$: imagePostBadgeLabel = imagePostVideoOnly ? '动态' : '图文';
+	$: imagePostPlatformLabel = isDouyin ? '抖音' : isTikTok ? 'TikTok' : '平台';
+	$: imagePostBadgeTitle = imagePostVideoOnly
+		? `${imagePostPlatformLabel}多段视频作品，没有可查看的原图`
+		: `${imagePostPlatformLabel}图文作品`;
+	$: imagePostBadgeColor = imagePostVideoOnly
+		? 'bg-violet-600 hover:bg-violet-600'
+		: 'bg-fuchsia-600 hover:bg-fuchsia-600';
+	export let detailHref: string = ''; // 详情页地址；不传时沿用 B 站地址
 	let coverFailed = false;
 	let lastVideoId: number | null = null;
 
@@ -64,6 +83,8 @@
 	function getStatusText(status: number): string {
 		if (status === 7) {
 			return '已完成';
+		} else if (status === 6) {
+			return '作品已删除';
 		} else if (status === 0) {
 			return '未开始';
 		} else {
@@ -74,6 +95,8 @@
 	function getSegmentColor(status: number): string {
 		if (status === 7) {
 			return 'bg-green-500'; // 绿色 - 成功
+		} else if (status === 6) {
+			return 'bg-slate-400'; // 灰色 - 作品已删除/已失效，不是失败
 		} else if (status === 0) {
 			return 'bg-yellow-500'; // 黄色 - 未开始
 		} else {
@@ -91,6 +114,15 @@
 				text: '无效',
 				color: 'outline',
 				description: 'B站已返回视频失效状态，已下载的本地文件和封面会继续保留显示。'
+			};
+		}
+
+		// 作品被作者删除/设为私密：后端把五个子任务都标成 6，优先于「部分失败」展示
+		if (downloadStatus.includes(6)) {
+			return {
+				text: '作品已删除',
+				color: 'outline',
+				description: '作品已被作者删除或设为私密，已跳过下载；如需重试可点重置。'
 			};
 		}
 
@@ -115,12 +147,23 @@
 		if (taskNames.length > 0) {
 			return taskNames[index] || `任务${index + 1}`;
 		}
+		if (/^(youtube|douyin|tiktok)-/.test(String(resourceId ?? ''))) {
+			return (
+				['视频封面', '视频信息', 'UP主头像', 'UP主信息', '视频下载'][index] || `任务${index + 1}`
+			);
+		}
 
 		// 根据视频类型返回不同的任务名称
 		const isBangumi = video.bangumi_title !== undefined;
 
 		if (isBangumi) {
-			const bangumiTaskNames = ['视频封面', 'tvshow.nfo / season.nfo', 'UP主头像', 'UP主信息', '分P下载'];
+			const bangumiTaskNames = [
+				'视频封面',
+				'tvshow.nfo / season.nfo',
+				'UP主头像',
+				'UP主信息',
+				'分P下载'
+			];
 			return bangumiTaskNames[index] || `任务${index + 1}`;
 		} else {
 			// 普通视频任务名称：VideoStatus[2] 对应 UP主头像下载
@@ -129,6 +172,7 @@
 		}
 	}
 
+	$: isUnavailable = video.download_status.includes(6);
 	$: overallStatus = getOverallStatus(video.download_status);
 	$: completed = video.download_status.filter((status) => status === 7).length;
 	$: total = video.download_status.length;
@@ -139,7 +183,7 @@
 			if (onReset) {
 				await onReset(force);
 			} else {
-				const response = await api.resetVideo(video.id, force);
+				const response = await api.resetVideo(resourceId ?? video.id, force);
 				// 根据返回结果显示不同的提示
 				if (response.data.resetted) {
 					toast.success('重置成功', {
@@ -173,7 +217,7 @@
 	}
 
 	function handleViewDetail() {
-		goto(`/video/${video.id}`);
+		goto(detailHref ? resolve(detailHref as Pathname) : resolve(`/video/${video.id}`));
 	}
 
 	function handleSelectionChange(event: Event) {
@@ -264,10 +308,13 @@
 	}
 
 	function getLocalCoverUrl(videoId: number): string {
-		return `/api/videos/${videoId}/cover`;
+		return `/api/videos/${resourceId ?? videoId}/cover`;
 	}
 
 	function getInitialCoverUrl(video: VideoInfo): string {
+		if (/^(youtube|douyin|tiktok)-/.test(String(resourceId ?? ''))) {
+			return getLocalCoverUrl(video.id);
+		}
 		if (video.valid === false) {
 			return getLocalCoverUrl(video.id);
 		}
@@ -276,7 +323,20 @@
 
 	function handleCoverImageError(event: Event) {
 		const target = event.currentTarget as HTMLImageElement;
-		if (video.valid !== false && video.cover && target.dataset.coverFallback !== 'local') {
+		const isExternalVideo = /^(youtube|douyin|tiktok)-/.test(String(resourceId ?? ''));
+		// 外部平台先试本地封面，本地不存在时只回源一次。旧逻辑会在
+		// local -> remote -> local 之间无限循环，导致未下载卡片闪烁并刷爆代理日志。
+		if (isExternalVideo && video.cover && !target.dataset.coverFallback) {
+			target.dataset.coverFallback = 'remote';
+			target.src = getProxiedImageUrl(video.cover);
+			return;
+		}
+		if (
+			!isExternalVideo &&
+			video.valid !== false &&
+			video.cover &&
+			target.dataset.coverFallback !== 'local'
+		) {
 			target.dataset.coverFallback = 'local';
 			target.src = getLocalCoverUrl(video.id);
 			return;
@@ -313,32 +373,71 @@
 				loading="lazy"
 				on:error={handleCoverImageError}
 			/>
-			<!-- 选择模式复选框覆盖在封面左上角 -->
-			{#if selectionMode}
-				<div class="absolute top-2 left-2 z-20">
-					<input
-						type="checkbox"
-						checked={selected}
-						on:change={handleSelectionChange}
-						on:click|stopPropagation
-						class="h-5 w-5 rounded border-2 border-white bg-white/80 text-blue-600 shadow-lg backdrop-blur-sm focus:ring-2 focus:ring-blue-500 focus:ring-offset-0"
-					/>
-				</div>
-			{/if}
-
-			{#if video.is_charge_video}
-				<div class="absolute top-2 {selectionMode ? 'left-10' : 'left-2'} z-20">
-					<Badge
-						class="bg-amber-500 text-xs text-white shadow-md hover:bg-amber-500"
-						title="充电专属视频，播放前需先为 UP 主充电"
-					>
-						充电视频
-					</Badge>
+			<!-- 类型标识和选择框统一排列在封面左上角 -->
+			{#if selectionMode || video.is_image_post || video.is_story || video.is_charge_video || video.skip_reason || isUnavailable}
+				<div
+					class="absolute top-2 left-2 z-20 flex max-w-[calc(100%-88px)] flex-col items-start gap-1.5"
+				>
+					{#if selectionMode}
+						<input
+							type="checkbox"
+							checked={selected}
+							on:change={handleSelectionChange}
+							on:click|stopPropagation
+							class="h-5 w-5 rounded border-2 border-white bg-white/80 text-blue-600 shadow-lg backdrop-blur-sm focus:ring-2 focus:ring-blue-500 focus:ring-offset-0"
+						/>
+					{/if}
+					{#if video.is_image_post}
+						<Badge
+							class="{imagePostBadgeColor} text-xs text-white shadow-md"
+							title={imagePostBadgeTitle}
+						>
+							{imagePostBadgeLabel}
+						</Badge>
+					{/if}
+					{#if isUnavailable}
+						<Badge
+							class="border border-slate-400/60 bg-slate-500/90 text-xs text-white shadow-md hover:bg-slate-500/90"
+							title={overallStatus.description}
+						>
+							作品已删除
+						</Badge>
+					{/if}
+					{#if video.is_story}
+						<Badge
+							class="bg-cyan-600 text-xs text-white shadow-md hover:bg-cyan-600"
+							title="抖音日常作品"
+						>
+							日常
+						</Badge>
+					{/if}
+					{#if video.is_charge_video}
+						<Badge
+							class={isTikTok
+								? 'bg-yellow-500 text-xs text-white shadow-md hover:bg-yellow-500'
+								: 'bg-amber-500 text-xs text-white shadow-md hover:bg-amber-500'}
+							title={isTikTok
+								? '你所在国家或地区无法下载此视频'
+								: isDouyin
+									? '付费视频，需购买后才能观看'
+									: '充电专属视频，播放前需先为 UP 主充电'}
+						>
+							{isTikTok ? '无法下载视频' : isDouyin ? '付费' : '充电视频'}
+						</Badge>
+					{/if}
+					{#if video.skip_reason}
+						<Badge
+							class="border border-yellow-500/60 bg-yellow-200 text-xs text-yellow-950 shadow-md hover:bg-yellow-200"
+							title={video.skip_reason}
+						>
+							未达到最低下载标准
+						</Badge>
+					{/if}
 				</div>
 			{/if}
 
 			<!-- 状态徽章覆盖在封面上 -->
-			<div class="absolute top-2 right-2 z-20">
+			<div class="absolute top-2 right-2 z-20" class:hidden={isUnavailable}>
 				<Tooltip.Root>
 					<Tooltip.Trigger>
 						<Badge
@@ -369,12 +468,42 @@
 					class="mt-0.5 h-4 w-4 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-2 focus:ring-blue-500 focus:ring-offset-0"
 				/>
 			{/if}
+			{#if (coverFailed || mode !== 'default') && (video.is_image_post || video.is_story)}
+				<Badge
+					class="mt-0.5 shrink-0 {imagePostBadgeColor} text-xs text-white"
+					title={imagePostBadgeTitle}
+				>
+					{imagePostBadgeLabel}
+				</Badge>
+			{/if}
+			{#if (coverFailed || mode !== 'default') && video.is_story}
+				<Badge
+					class="mt-0.5 shrink-0 bg-cyan-600 text-xs text-white hover:bg-cyan-600"
+					title="抖音日常作品"
+				>
+					日常
+				</Badge>
+			{/if}
 			{#if (coverFailed || mode !== 'default') && video.is_charge_video}
 				<Badge
-					class="mt-0.5 shrink-0 bg-amber-500 text-xs text-white hover:bg-amber-500"
-					title="充电专属视频，播放前需先为 UP 主充电"
+					class="mt-0.5 shrink-0 {isTikTok
+						? 'bg-yellow-500 text-xs text-white hover:bg-yellow-500'
+						: 'bg-amber-500 text-xs text-white hover:bg-amber-500'}"
+					title={isTikTok
+						? '你所在国家或地区无法下载此视频'
+						: isDouyin
+							? '付费视频，需购买后才能观看'
+							: '充电专属视频，播放前需先为 UP 主充电'}
 				>
-					充电视频
+					{isTikTok ? '无法下载视频' : isDouyin ? '付费' : '充电视频'}
+				</Badge>
+			{/if}
+			{#if (coverFailed || mode !== 'default') && video.skip_reason}
+				<Badge
+					class="mt-0.5 shrink-0 border border-yellow-500/60 bg-yellow-200 text-xs text-yellow-950 hover:bg-yellow-200"
+					title={video.skip_reason}
+				>
+					未达到最低下载标准
 				</Badge>
 			{/if}
 			<CardTitle
@@ -427,7 +556,7 @@
 			<div class="flex flex-wrap gap-2">
 				{#each customMetaBadges as badge (`${badge.label}-${badge.value}`)}
 					<div
-						class="bg-muted/70 flex min-w-0 max-w-full items-center gap-1 rounded-md border px-2 py-1 text-xs"
+						class="bg-muted/70 flex max-w-full min-w-0 items-center gap-1 rounded-md border px-2 py-1 text-xs"
 						title={badge.title ?? `${badge.label}：${badge.value}`}
 					>
 						<span class="text-muted-foreground shrink-0">{badge.label}</span>
@@ -501,7 +630,6 @@
 					</Button>
 				</div>
 			{/if}
-
 		</div>
 	</CardContent>
 </Card>
@@ -519,6 +647,11 @@
 					• <strong>重置失败</strong>：仅重置失败的任务<br />
 					• <strong>强制重置</strong>：重置所有任务，重新下载
 				</p>
+				{#if isUnavailable}
+					<p class="text-muted-foreground mt-1 text-sm">
+						作品已被作者删除或设为私密，请使用「强制重置」重新尝试下载。
+					</p>
+				{/if}
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 		<AlertDialog.Footer>

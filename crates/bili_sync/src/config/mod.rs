@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -12,6 +13,7 @@ mod item;
 mod manager;
 
 use crate::bilibili::{Credential, DanmakuOption, FilterOption};
+pub(crate) use crate::config::bundle::validate_naming_template_syntax;
 pub use crate::config::bundle::ConfigBundle;
 pub use crate::config::clap::version;
 pub use crate::config::global::{
@@ -200,11 +202,28 @@ pub struct Config {
     pub submission_quick_subscribe_path: Cow<'static, str>,
     #[serde(default = "default_quick_subscribe_path_template")]
     pub bangumi_quick_subscribe_path: Cow<'static, str>,
+    #[serde(default = "default_quick_subscribe_path_template")]
+    pub pugv_quick_subscribe_path: Cow<'static, str>,
+    /// 漫画（哔哩哔哩漫画）快捷订阅路径模板
+    #[serde(default = "default_quick_subscribe_path_template")]
+    pub manga_quick_subscribe_path: Cow<'static, str>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板，key 形如 `youtube:channel`。
+    ///
+    /// 上面 6 个固定字段是旧版格式，只为回退兼容而保留：首次加载时若本映射为空，
+    /// 会用非空的旧字段 seed 一次；之后一律以本映射为准（找不到 key 的回退逻辑在前端）。
+    #[serde(default)]
+    pub quick_subscribe_paths: BTreeMap<String, String>,
     /// 可选的 ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
     #[serde(default = "default_ffmpeg_path")]
     pub ffmpeg_path: String,
     #[serde(default = "default_split_chapters_after_download")]
     pub split_chapters_after_download: bool,
+    /// 外源网络代理（YouTube/TikTok 等平台的 yt-dlp 与直链下载共用）。
+    #[serde(default)]
+    pub proxy: String,
+    /// 兼容旧配置：早期仅供 YouTube 使用的代理字段，新值写入 `proxy`。
+    #[serde(default)]
+    pub youtube_proxy: String,
     #[serde(default)]
     pub nfo_time_type: NFOTimeType,
     #[serde(default)]
@@ -217,7 +236,7 @@ pub struct Config {
     pub cdn_sorting: bool,
     #[serde(default)]
     pub submission_risk_control: crate::config::item::SubmissionRiskControlConfig,
-    /// UP主投稿源扫描策略（分批/自适应）
+    /// B站合集/收藏夹/UP主投稿源扫描策略（分批/自适应）
     #[serde(default)]
     pub submission_scan_strategy: SubmissionScanStrategyConfig,
     #[serde(default)]
@@ -244,6 +263,28 @@ pub struct Config {
     // 番剧是否使用Season文件夹结构（同时启用系列名标准化）
     #[serde(default = "default_bangumi_use_season_structure")]
     pub bangumi_use_season_structure: bool,
+    // 结构变化（如单P变多P）后是否自动把已下载的分页文件迁入 Season 目录
+    #[serde(default = "default_auto_reorganize_pages")]
+    pub auto_reorganize_pages: bool,
+    /// 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
+    #[serde(default = "default_filename_strict_cleaning")]
+    pub filename_strict_cleaning: bool,
+    /// 下载暂存目录：设置后下载中的中间文件先写到该目录，合并与校验通过后再移动到最终位置。
+    /// 留空表示与旧版本行为一致（中间文件直接写在目标文件旁边）。
+    #[serde(default)]
+    pub download_staging_dir: Option<PathBuf>,
+    /// 历史下载暂存目录：切换下载暂存目录时保留旧根，用于启动统计与手动清理残留。
+    /// 只由程序维护，不在设置页展示，也不接受配置接口直接写入。
+    #[serde(default)]
+    pub download_staging_previous_dirs: Vec<PathBuf>,
+    /// 自动创建过的下载暂存目录（下载暂存目录留空时按视频源目录自动派生）：
+    /// 用于启动统计与「清理暂存残留」覆盖这些隐藏目录。只由程序维护。
+    #[serde(default)]
+    pub download_staging_auto_dirs: Vec<PathBuf>,
+    /// 暂停自动监控的平台：取值为 [`SCAN_PLATFORM_KEYS`] 中的 key。
+    /// 暂停后不再自动扫描该平台的新内容，也不再自动下载该平台的待处理视频。
+    #[serde(default)]
+    pub paused_scan_platforms: Vec<String>,
     // 推送通知配置
     #[serde(default)]
     pub notification: NotificationConfig,
@@ -280,6 +321,14 @@ fn default_collection_use_season_structure() -> bool {
 
 fn default_bangumi_use_season_structure() -> bool {
     true // 默认使用Season结构（同时启用系列名标准化）
+}
+
+fn default_auto_reorganize_pages() -> bool {
+    true // 默认在结构变化后自动整理已下载的分页文件
+}
+
+fn default_filename_strict_cleaning() -> bool {
+    true // 默认严格清洗文件名（去掉 emoji / 颜文字）
 }
 
 fn default_cdn_sorting() -> bool {
@@ -663,6 +712,7 @@ impl Clone for Config {
                 no_dolby_audio: self.filter_option.no_dolby_audio,
                 no_hdr: self.filter_option.no_hdr,
                 no_hires: self.filter_option.no_hires,
+                prefer_douyin_original: self.filter_option.prefer_douyin_original,
             },
             danmaku_option: DanmakuOption {
                 duration: self.danmaku_option.duration,
@@ -693,8 +743,12 @@ impl Clone for Config {
             collection_quick_subscribe_path: self.collection_quick_subscribe_path.clone(),
             submission_quick_subscribe_path: self.submission_quick_subscribe_path.clone(),
             bangumi_quick_subscribe_path: self.bangumi_quick_subscribe_path.clone(),
+            pugv_quick_subscribe_path: self.pugv_quick_subscribe_path.clone(),
+            manga_quick_subscribe_path: self.manga_quick_subscribe_path.clone(),
             ffmpeg_path: self.ffmpeg_path.clone(),
             split_chapters_after_download: self.split_chapters_after_download,
+            proxy: self.proxy.clone(),
+            youtube_proxy: self.youtube_proxy.clone(),
             nfo_time_type: self.nfo_time_type.clone(),
             nfo_config: self.nfo_config.clone(),
             concurrent_limit: self.concurrent_limit.clone(),
@@ -711,6 +765,13 @@ impl Clone for Config {
             multi_page_use_season_structure: self.multi_page_use_season_structure,
             collection_use_season_structure: self.collection_use_season_structure,
             bangumi_use_season_structure: self.bangumi_use_season_structure,
+            auto_reorganize_pages: self.auto_reorganize_pages,
+            filename_strict_cleaning: self.filename_strict_cleaning,
+            download_staging_dir: self.download_staging_dir.clone(),
+            download_staging_previous_dirs: self.download_staging_previous_dirs.clone(),
+            download_staging_auto_dirs: self.download_staging_auto_dirs.clone(),
+            paused_scan_platforms: self.paused_scan_platforms.clone(),
+            quick_subscribe_paths: self.quick_subscribe_paths.clone(),
             notification: self.notification.clone(),
             enable_startup_data_fix: self.enable_startup_data_fix,
             enable_cid_population: self.enable_cid_population,
@@ -743,8 +804,12 @@ impl Default for Config {
             collection_quick_subscribe_path: default_quick_subscribe_path_template(),
             submission_quick_subscribe_path: default_quick_subscribe_path_template(),
             bangumi_quick_subscribe_path: default_quick_subscribe_path_template(),
+            pugv_quick_subscribe_path: default_quick_subscribe_path_template(),
+            manga_quick_subscribe_path: default_quick_subscribe_path_template(),
             ffmpeg_path: default_ffmpeg_path(),
             split_chapters_after_download: default_split_chapters_after_download(),
+            proxy: String::new(),
+            youtube_proxy: String::new(),
             nfo_time_type: NFOTimeType::FavTime,
             nfo_config: NFOConfig::default(),
             concurrent_limit: ConcurrentLimit::default(),
@@ -761,6 +826,13 @@ impl Default for Config {
             multi_page_use_season_structure: default_multi_page_use_season_structure(),
             collection_use_season_structure: default_collection_use_season_structure(),
             bangumi_use_season_structure: default_bangumi_use_season_structure(),
+            auto_reorganize_pages: default_auto_reorganize_pages(),
+            filename_strict_cleaning: default_filename_strict_cleaning(),
+            download_staging_dir: None,
+            download_staging_previous_dirs: Vec::new(),
+            download_staging_auto_dirs: Vec::new(),
+            paused_scan_platforms: Vec::new(),
+            quick_subscribe_paths: BTreeMap::new(),
             notification: NotificationConfig::default(),
             enable_startup_data_fix: false, // 默认关闭，减少不必要的日志
             enable_cid_population: false,   // 默认关闭，减少不必要的日志
@@ -770,7 +842,218 @@ impl Default for Config {
     }
 }
 
+/// 历史下载暂存目录最多保留的数量，避免配置无限增长。
+pub const MAX_DOWNLOAD_STAGING_PREVIOUS_DIRS: usize = 5;
+
+/// 清理历史下载暂存目录列表：只保留绝对路径、按出现顺序去重、剔除与当前暂存目录重复的项，
+/// 并限制最多 [`MAX_DOWNLOAD_STAGING_PREVIOUS_DIRS`] 个。
+pub fn sanitize_download_staging_previous_dirs(previous_dirs: &mut Vec<PathBuf>, current: Option<&Path>) {
+    let mut sanitized: Vec<PathBuf> = Vec::with_capacity(previous_dirs.len());
+    for dir in previous_dirs.drain(..) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        if current.is_some_and(|current| current == dir.as_path()) {
+            continue;
+        }
+        if sanitized.contains(&dir) {
+            continue;
+        }
+        sanitized.push(dir);
+        if sanitized.len() == MAX_DOWNLOAD_STAGING_PREVIOUS_DIRS {
+            break;
+        }
+    }
+    *previous_dirs = sanitized;
+}
+
+/// 记录被替换下来的旧暂存目录：只记绝对路径、去重（已存在时移到最新位置），
+/// 最多保留最近 [`MAX_DOWNLOAD_STAGING_PREVIOUS_DIRS`] 个。
+pub fn remember_previous_download_staging_dir(previous_dirs: &mut Vec<PathBuf>, previous: PathBuf) {
+    if !previous.is_absolute() {
+        return;
+    }
+    previous_dirs.retain(|dir| dir != &previous);
+    previous_dirs.push(previous);
+    let overflow = previous_dirs.len().saturating_sub(MAX_DOWNLOAD_STAGING_PREVIOUS_DIRS);
+    if overflow > 0 {
+        previous_dirs.drain(..overflow);
+    }
+}
+
+/// 自动下载暂存目录最多保留的数量，避免配置无限增长。
+pub const MAX_DOWNLOAD_STAGING_AUTO_DIRS: usize = 16;
+
+/// 清理自动下载暂存目录列表：只保留绝对路径、去重，并限制个数。
+pub fn sanitize_download_staging_auto_dirs(auto_dirs: &mut Vec<PathBuf>) {
+    let mut sanitized: Vec<PathBuf> = Vec::with_capacity(auto_dirs.len());
+    for dir in auto_dirs.drain(..) {
+        if !dir.is_absolute() || sanitized.contains(&dir) {
+            continue;
+        }
+        sanitized.push(dir);
+        if sanitized.len() == MAX_DOWNLOAD_STAGING_AUTO_DIRS {
+            break;
+        }
+    }
+    *auto_dirs = sanitized;
+}
+
+/// 记录自动派生并使用过的下载暂存目录：只记绝对路径、去重（已存在时移到最新位置）。
+pub fn remember_download_staging_auto_dir(auto_dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.is_absolute() {
+        return;
+    }
+    auto_dirs.retain(|existing| existing != &dir);
+    auto_dirs.push(dir);
+    let overflow = auto_dirs.len().saturating_sub(MAX_DOWNLOAD_STAGING_AUTO_DIRS);
+    if overflow > 0 {
+        auto_dirs.drain(..overflow);
+    }
+}
+
+/// 平台监控开关支持的平台 key：B站。
+pub const SCAN_PLATFORM_BILIBILI: &str = "bilibili";
+/// 平台监控开关支持的平台 key：YouTube。
+pub const SCAN_PLATFORM_YOUTUBE: &str = "youtube";
+/// 平台监控开关支持的平台 key：抖音。
+pub const SCAN_PLATFORM_DOUYIN: &str = "douyin";
+/// 平台监控开关支持的平台 key：TikTok。
+pub const SCAN_PLATFORM_TIKTOK: &str = "tiktok";
+
+/// 平台监控开关支持的平台 key 列表。
+pub const SCAN_PLATFORM_KEYS: [&str; 4] = [
+    SCAN_PLATFORM_BILIBILI,
+    SCAN_PLATFORM_YOUTUBE,
+    SCAN_PLATFORM_DOUYIN,
+    SCAN_PLATFORM_TIKTOK,
+];
+
+/// 规范化「暂停监控的平台」列表：转小写、去掉首尾空白、只保留合法平台、去重（保留首次出现顺序）。
+/// 快捷订阅路径模板支持的平台（与前端 `PlatformKey` 对齐）。
+pub const QUICK_SUBSCRIBE_PATH_PLATFORMS: [&str; 4] = ["bilibili", "youtube", "douyin", "tiktok"];
+
+/// 生成 `<platform>:<source_type>` 形式的 key（均已 trim + 小写）。
+#[allow(dead_code, reason = "后端快捷订阅暂由前端做回退，保留精确查找能力给后续后端使用")]
+pub fn quick_subscribe_path_key(platform: &str, source_type: &str) -> String {
+    format!(
+        "{}:{}",
+        platform.trim().to_ascii_lowercase(),
+        source_type.trim().to_ascii_lowercase()
+    )
+}
+
+/// 归一化「平台 × 订阅类型」路径模板：平台小写且必须是已知平台，类型小写非空，模板 trim 非空。
+pub fn normalize_quick_subscribe_paths(paths: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut normalized = BTreeMap::new();
+    for (raw_key, raw_value) in paths {
+        let Some((platform, source_type)) = raw_key.split_once(':') else {
+            continue;
+        };
+        let platform = platform.trim().to_ascii_lowercase();
+        if !QUICK_SUBSCRIBE_PATH_PLATFORMS.contains(&platform.as_str()) {
+            continue;
+        }
+        let source_type = source_type.trim().to_ascii_lowercase();
+        if source_type.is_empty() {
+            continue;
+        }
+        let template = raw_value.trim();
+        if template.is_empty() {
+            continue;
+        }
+        normalized.insert(format!("{platform}:{source_type}"), template.to_string());
+    }
+    normalized
+}
+
+pub fn normalize_paused_scan_platforms(platforms: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::with_capacity(platforms.len());
+    for platform in platforms {
+        let key = platform.trim().to_ascii_lowercase();
+        if !SCAN_PLATFORM_KEYS.contains(&key.as_str()) || normalized.contains(&key) {
+            continue;
+        }
+        normalized.push(key);
+    }
+    normalized
+}
+
+/// 判断某个平台是否在暂停监控列表中。
+pub fn is_scan_platform_paused(platforms: &[String], platform: &str) -> bool {
+    platforms.iter().any(|paused| paused == platform)
+}
+
 impl Config {
+    /// 加载配置时清理非法值：下载暂存目录必须是绝对路径，否则回退为「未配置」。
+    ///
+    /// 相对路径会按进程工作目录解析，可能把下载中间文件写到容器工作目录或错误磁盘，
+    /// 因此这里直接丢弃并打 WARN，让下载回到「与媒体目录相同」的旧行为。
+    pub fn sanitize_download_staging_dir(&mut self) {
+        if let Some(staging_dir) = self.download_staging_dir.as_ref() {
+            if !staging_dir.is_absolute() {
+                warn!(
+                    "下载暂存目录配置无效（必须是绝对路径），已忽略并回退为不使用暂存目录: {}",
+                    staging_dir.display()
+                );
+                self.download_staging_dir = None;
+            }
+        }
+        sanitize_download_staging_previous_dirs(
+            &mut self.download_staging_previous_dirs,
+            self.download_staging_dir.as_deref(),
+        );
+        sanitize_download_staging_auto_dirs(&mut self.download_staging_auto_dirs);
+    }
+
+    /// 加载/更新配置时清理「暂停监控的平台」：只保留合法平台并去重。
+    pub fn sanitize_paused_scan_platforms(&mut self) {
+        self.paused_scan_platforms = normalize_paused_scan_platforms(&self.paused_scan_platforms);
+    }
+
+    /// 指定平台是否暂停了自动监控。
+    pub fn is_scan_platform_paused(&self, platform: &str) -> bool {
+        is_scan_platform_paused(&self.paused_scan_platforms, platform)
+    }
+
+    /// 清理「平台 × 订阅类型」路径模板：key 归一化（平台小写、类型小写），丢弃空值/未知平台。
+    pub fn sanitize_quick_subscribe_paths(&mut self) {
+        self.quick_subscribe_paths = normalize_quick_subscribe_paths(&self.quick_subscribe_paths);
+    }
+
+    /// 首次加载时用旧版 6 个固定模板 seed 映射（旧字段非空才搬），保证升级无感。
+    pub fn seed_quick_subscribe_paths_from_legacy(&mut self) {
+        if !self.quick_subscribe_paths.is_empty() {
+            return;
+        }
+        let legacy: [(&str, String); 6] = [
+            ("favorite", self.favorite_quick_subscribe_path.to_string()),
+            ("collection", self.collection_quick_subscribe_path.to_string()),
+            ("submission", self.submission_quick_subscribe_path.to_string()),
+            ("bangumi", self.bangumi_quick_subscribe_path.to_string()),
+            ("pugv", self.pugv_quick_subscribe_path.to_string()),
+            ("manga", self.manga_quick_subscribe_path.to_string()),
+        ];
+        for (source_type, template) in legacy {
+            let template = template.trim();
+            if template.is_empty() {
+                continue;
+            }
+            self.quick_subscribe_paths
+                .insert(format!("bilibili:{source_type}"), template.to_string());
+        }
+    }
+
+    /// 按「平台 + 订阅类型」查路径模板（精确匹配，不做事后回退）。
+    #[allow(
+        dead_code,
+        reason = "前端已按平台×类型取模板，后端保留同一份查找语义供测试与后续使用"
+    )]
+    pub fn quick_subscribe_path(&self, platform: &str, source_type: &str) -> Option<&str> {
+        let key = quick_subscribe_path_key(platform, source_type);
+        self.quick_subscribe_paths.get(&key).map(String::as_str)
+    }
+
     #[cfg(not(test))]
     pub fn check(&self) -> bool {
         let mut ok = true;
@@ -808,6 +1091,12 @@ impl Config {
         if !self.upper_path.is_absolute() {
             ok = false;
             error!("up 主头像保存的路径应为绝对路径");
+        }
+        if let Some(staging_dir) = &self.download_staging_dir {
+            if !staging_dir.is_absolute() {
+                ok = false;
+                error!("下载暂存目录应为绝对路径，检测到: {}", staging_dir.display());
+            }
         }
         if self.video_name.is_empty() {
             ok = false;
@@ -871,5 +1160,204 @@ impl Config {
         }
 
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn sanitize_download_staging_dir_drops_relative_path() {
+        let mut config = Config {
+            download_staging_dir: Some(PathBuf::from("rel/stage")),
+            ..Default::default()
+        };
+        config.sanitize_download_staging_dir();
+        assert_eq!(config.download_staging_dir, None);
+    }
+
+    #[test]
+    fn sanitize_download_staging_dir_keeps_absolute_path() {
+        let mut config = Config {
+            download_staging_dir: Some(PathBuf::from("/mnt/staging")),
+            ..Default::default()
+        };
+        config.sanitize_download_staging_dir();
+        assert_eq!(config.download_staging_dir.as_deref(), Some(Path::new("/mnt/staging")));
+    }
+
+    #[test]
+    fn sanitize_download_staging_previous_dirs_drops_relative_duplicates_and_current() {
+        let mut previous = vec![
+            PathBuf::from("/mnt/old-a"),
+            PathBuf::from("rel/stage"),
+            PathBuf::from("/mnt/current"),
+            PathBuf::from("/mnt/old-a"),
+            PathBuf::from("/mnt/old-b"),
+        ];
+        sanitize_download_staging_previous_dirs(&mut previous, Some(Path::new("/mnt/current")));
+        assert_eq!(previous, vec![PathBuf::from("/mnt/old-a"), PathBuf::from("/mnt/old-b")]);
+    }
+
+    #[test]
+    fn remember_previous_download_staging_dir_keeps_recent_five() {
+        let mut previous = Vec::new();
+        for index in 0..7 {
+            remember_previous_download_staging_dir(&mut previous, PathBuf::from(format!("/mnt/staging-{index}")));
+        }
+        assert_eq!(previous.len(), MAX_DOWNLOAD_STAGING_PREVIOUS_DIRS);
+        assert_eq!(
+            previous.first().map(PathBuf::as_path),
+            Some(Path::new("/mnt/staging-2"))
+        );
+        assert_eq!(previous.last().map(PathBuf::as_path), Some(Path::new("/mnt/staging-6")));
+    }
+
+    #[test]
+    fn remember_previous_download_staging_dir_ignores_relative_paths() {
+        let mut previous = vec![PathBuf::from("/mnt/old")];
+        remember_previous_download_staging_dir(&mut previous, PathBuf::from("rel/stage"));
+        assert_eq!(previous, vec![PathBuf::from("/mnt/old")]);
+    }
+
+    #[test]
+    fn remember_download_staging_auto_dir_dedupes_and_keeps_recent_sixteen() {
+        let mut auto_dirs = Vec::new();
+        for index in 0..20 {
+            remember_download_staging_auto_dir(&mut auto_dirs, PathBuf::from(format!("/mnt/auto-{index}")));
+        }
+        assert_eq!(auto_dirs.len(), MAX_DOWNLOAD_STAGING_AUTO_DIRS);
+        assert_eq!(auto_dirs.first().map(PathBuf::as_path), Some(Path::new("/mnt/auto-4")));
+        assert_eq!(auto_dirs.last().map(PathBuf::as_path), Some(Path::new("/mnt/auto-19")));
+        remember_download_staging_auto_dir(&mut auto_dirs, PathBuf::from("/mnt/auto-4"));
+        assert_eq!(auto_dirs.last().map(PathBuf::as_path), Some(Path::new("/mnt/auto-4")));
+        assert_eq!(auto_dirs.len(), MAX_DOWNLOAD_STAGING_AUTO_DIRS);
+    }
+
+    #[test]
+    fn sanitize_download_staging_auto_dirs_drops_relative_and_duplicates() {
+        let mut auto_dirs = vec![
+            PathBuf::from("/mnt/a"),
+            PathBuf::from("rel/auto"),
+            PathBuf::from("/mnt/a"),
+            PathBuf::from("/mnt/b"),
+        ];
+        sanitize_download_staging_auto_dirs(&mut auto_dirs);
+        assert_eq!(auto_dirs, vec![PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")]);
+    }
+
+    #[test]
+    fn config_default_has_no_auto_staging_dirs() {
+        let config = Config::default();
+        assert!(config.download_staging_auto_dirs.is_empty());
+    }
+
+    #[test]
+    fn filename_strict_cleaning_defaults_to_enabled() {
+        assert!(Config::default().filename_strict_cleaning);
+    }
+
+    #[test]
+    fn paused_scan_platforms_defaults_to_empty() {
+        assert!(Config::default().paused_scan_platforms.is_empty());
+    }
+
+    #[test]
+    fn normalize_paused_scan_platforms_drops_unknown_and_duplicates() {
+        let input = vec![
+            " YouTube ".to_string(),
+            "douyin".to_string(),
+            "bogus".to_string(),
+            "youtube".to_string(),
+            "BILIBILI".to_string(),
+        ];
+        assert_eq!(
+            normalize_paused_scan_platforms(&input),
+            vec!["youtube".to_string(), "douyin".to_string(), "bilibili".to_string()]
+        );
+    }
+
+    #[test]
+    fn sanitize_paused_scan_platforms_cleans_config() {
+        let mut config = Config {
+            paused_scan_platforms: vec![" TikTok ".to_string(), "unknown".to_string(), "tiktok".to_string()],
+            ..Default::default()
+        };
+        config.sanitize_paused_scan_platforms();
+        assert_eq!(config.paused_scan_platforms, vec!["tiktok".to_string()]);
+    }
+
+    #[test]
+    fn normalize_quick_subscribe_paths_normalizes_and_drops_invalid_entries() {
+        let input = BTreeMap::from([
+            (" YouTube : Channel ".to_string(), "  YouTube/{{name}}  ".to_string()),
+            ("douyin:story".to_string(), "抖音/{{name}}".to_string()),
+            ("bogus:channel".to_string(), "X".to_string()),
+            ("youtube:".to_string(), "X".to_string()),
+            ("tiktok:user".to_string(), "   ".to_string()),
+        ]);
+        let normalized = normalize_quick_subscribe_paths(&input);
+        assert_eq!(
+            normalized,
+            BTreeMap::from([
+                ("youtube:channel".to_string(), "YouTube/{{name}}".to_string()),
+                ("douyin:story".to_string(), "抖音/{{name}}".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn seed_quick_subscribe_paths_moves_non_empty_legacy_fields() {
+        let mut config = Config {
+            favorite_quick_subscribe_path: Cow::Borrowed("收藏/{{name}}"),
+            submission_quick_subscribe_path: Cow::Borrowed("  "),
+            manga_quick_subscribe_path: Cow::Borrowed("漫画/{{name}}"),
+            ..Default::default()
+        };
+        config.seed_quick_subscribe_paths_from_legacy();
+        assert_eq!(
+            config.quick_subscribe_paths,
+            BTreeMap::from([
+                ("bilibili:favorite".to_string(), "收藏/{{name}}".to_string()),
+                ("bilibili:manga".to_string(), "漫画/{{name}}".to_string()),
+            ])
+        );
+
+        // 已经有映射时不再 seed，避免覆盖用户后来改过的模板。
+        let mut existing = Config {
+            favorite_quick_subscribe_path: Cow::Borrowed("旧/{{name}}"),
+            quick_subscribe_paths: BTreeMap::from([("youtube:channel".to_string(), "YT".to_string())]),
+            ..Default::default()
+        };
+        existing.seed_quick_subscribe_paths_from_legacy();
+        assert_eq!(
+            existing.quick_subscribe_paths,
+            BTreeMap::from([("youtube:channel".to_string(), "YT".to_string())])
+        );
+    }
+
+    #[test]
+    fn quick_subscribe_path_lookup_is_exact_match() {
+        let config = Config {
+            quick_subscribe_paths: BTreeMap::from([("youtube:channel".to_string(), "YouTube/{{name}}".to_string())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.quick_subscribe_path("YouTube", " Channel "),
+            Some("YouTube/{{name}}")
+        );
+        assert_eq!(config.quick_subscribe_path("youtube", "playlist"), None);
+        assert_eq!(config.quick_subscribe_path("douyin", "story"), None);
+    }
+
+    #[test]
+    fn is_scan_platform_paused_matches_exact_key() {
+        let platforms = vec!["youtube".to_string(), "douyin".to_string()];
+        assert!(is_scan_platform_paused(&platforms, SCAN_PLATFORM_YOUTUBE));
+        assert!(is_scan_platform_paused(&platforms, SCAN_PLATFORM_DOUYIN));
+        assert!(!is_scan_platform_paused(&platforms, SCAN_PLATFORM_BILIBILI));
+        assert!(!is_scan_platform_paused(&platforms, SCAN_PLATFORM_TIKTOK));
     }
 }

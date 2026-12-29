@@ -9,6 +9,7 @@
 	import { CustomSelect } from '$lib/components/ui/select';
 	import { SheetFooter } from '$lib/components/ui/sheet';
 	import * as Tabs from '$lib/components/ui/tabs';
+	import * as AlertDialog from '$lib/components/ui/alert-dialog';
 	import QrLogin from '$lib/components/qr-login.svelte';
 	import ResponsiveSheet from '$lib/components/responsive-sheet.svelte';
 	import SectionHeader from '$lib/components/section-header.svelte';
@@ -33,16 +34,27 @@
 		BellIcon,
 		SparklesIcon,
 		RefreshCwIcon,
-		EyeIcon
+		DatabaseIcon,
+		EyeIcon,
+		YoutubeIcon,
+		Music2Icon,
+		FolderTreeIcon
 	} from 'lucide-svelte';
 	import { onMount } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { theme, setTheme } from '$lib/stores/theme';
 	import { runRequest } from '$lib/utils/request.js';
+	import {
+		PLATFORM_PATH_TEMPLATES,
+		legacyQuickSubscribePathsFromConfig
+	} from '$lib/quick-subscribe-paths';
 	import { IsMobile, IsTablet } from '$lib/hooks/is-mobile.svelte.js';
 	// import type { Theme } from '$lib/stores/theme'; // 未使用，已注释
 	import ThemeToggle from '$lib/components/theme-toggle.svelte';
 	import Loading from '$lib/components/ui/Loading.svelte';
+	import YouTubeLoginPanel from '$lib/components/youtube-login-panel.svelte';
+	import DouyinLoginPanel from '$lib/components/douyin-login-panel.svelte';
+	import TikTokLoginPanel from '$lib/components/tiktok-login-panel.svelte';
 
 	let config: ConfigResponse | null = null;
 	let loading = false;
@@ -91,6 +103,30 @@
 			icon: KeyIcon
 		},
 		{
+			id: 'youtube_login',
+			title: 'YouTube 登录状态',
+			description: '从电脑端助手或 cookies.txt 导入',
+			icon: YoutubeIcon
+		},
+		{
+			id: 'network_proxy',
+			title: '网络代理',
+			description: '外源网络代理（YouTube / TikTok）',
+			icon: SettingsIcon
+		},
+		{
+			id: 'douyin_login',
+			title: '抖音登录状态',
+			description: '从电脑端助手或 cookies.txt 导入',
+			icon: Music2Icon
+		},
+		{
+			id: 'tiktok_login',
+			title: 'TikTok 登录状态',
+			description: '从 cookies.txt 导入，公开内容无需登录',
+			icon: Music2Icon
+		},
+		{
 			id: 'risk',
 			title: '风控配置',
 			description: 'UP主投稿获取风控策略',
@@ -127,6 +163,18 @@
 			icon: SparklesIcon
 		},
 		{
+			id: 'database',
+			title: '数据库管理',
+			description: '查看数据库状态，清理缓存与孤立记录',
+			icon: DatabaseIcon
+		},
+		{
+			id: 'quick_paths',
+			title: '快捷订阅路径模板',
+			description: '按平台和订阅类型配置添加源时的默认保存路径',
+			icon: FolderTreeIcon
+		},
+		{
 			id: 'system',
 			title: '系统设置',
 			description: '扫描间隔等其他设置',
@@ -140,13 +188,24 @@
 		download: '控制下载并发、速率限制、任务执行方式和下载器行为。',
 		danmaku: '配置弹幕文件的显示样式、布局参数和同步策略。',
 		credential: '填写 B 站登录凭证，影响会员画质、互动内容和受限接口访问。',
+		youtube_login: '通过电脑端登录助手或 cookies.txt 管理 yt-dlp 使用的 YouTube 登录状态。',
+		network_proxy:
+			'外源网络代理：YouTube 与 TikTok 的搜索、扫描、直链解析和下载共用；B站与抖音不受影响。',
+		douyin_login:
+			'通过同一个电脑端登录助手或 cookies.txt 管理抖音作者作品扫描和下载所需的 Cookie。',
+		tiktok_login:
+			'管理 TikTok 作者扫描所用的 cookies.txt；TikTok 公开作者主页无需登录即可同步，导入后 yt-dlp 可访问需要登录的私密/受限内容。',
 		risk: '调整投稿源扫描时的风控规避策略、批量设置和延迟参数。',
 		captcha: '设置遇到验证码风控时的处理模式、超时和自动识别参数。',
 		aria2: '配置外部 Aria2 的健康检查、自动重启和监控策略。',
 		interface: '调整主题模式和前端界面显示偏好。',
 		notification: '配置扫描完成后的推送渠道、测试发送和通知内容。',
 		ai_rename: '配置 AI 自动重命名的启用范围、提示词和相关行为。',
-		system: '调整扫描间隔、监听端口、路径模板和基础系统行为。'
+		quick_paths:
+			'按平台（B站 / YouTube / 抖音 / TikTok）和订阅类型分别配置添加源时默认带出的保存路径；只影响新添加的源。',
+		system: '调整扫描间隔、监听端口、路径模板和基础系统行为。',
+		database:
+			'查看数据库文件信息与各表数据量；可清理图片代理缓存、AI 对话历史、任务队列历史与孤立记录，执行 VACUUM 压缩或备份数据库。'
 	} as const;
 
 	function getSettingTooltip(id: string) {
@@ -158,6 +217,7 @@
 		nfoIncludeGenre: true,
 		bindAddress: '0.0.0.0:12345',
 		parallelDownloadThreads: 4,
+		parallelDownloadGooglevideoMaxConnections: 16,
 		codecs: ['AVC', 'HEV', 'AV1'],
 		danmakuDuration: 15.0,
 		danmakuFontSize: 25,
@@ -224,6 +284,12 @@
 		return fallback;
 	}
 
+	// 并发提示用：输入框可能是空串/0/负数，统一兜成默认值，避免界面上算出 NaN 或 0
+	function normalizeConcurrencyValue(value: unknown, fallback: number): number {
+		const parsed = normalizeNumberInput(value, fallback);
+		return parsed > 0 ? parsed : fallback;
+	}
+
 	// 表单数据
 	let videoName = '{{upper_name}}';
 	let pageName = '{{pubtime}}-{{bvid}}';
@@ -242,6 +308,7 @@
 	let parallelDownloadEnabled = false;
 	let parallelDownloadThreads = 4;
 	let parallelDownloadUseAria2 = false;
+	let parallelDownloadGooglevideoMaxConnections = 16;
 
 	// 视频质量设置
 	let videoMaxQuality = 'Quality8k';
@@ -253,6 +320,7 @@
 	let noDolbyAudio = false;
 	let noHdr = false;
 	let noHires = false;
+	let preferDouyinOriginal = true;
 
 	// 弹幕设置
 	let danmakuDuration = 15.0;
@@ -281,14 +349,78 @@
 	let rateLimit = 4;
 	let rateDuration = 250;
 
+	// 「下载线程数」兜底后的值（空/0 时按默认 4 处理）
+	$: effectiveDownloadThreads = normalizeConcurrencyValue(parallelDownloadThreads, 4);
+	// 「YouTube 单文件连接数」兜底后的值（空/0 时按默认 16 处理）
+	$: effectiveGooglevideoMaxConnections = normalizeConcurrencyValue(
+		parallelDownloadGooglevideoMaxConnections,
+		16
+	);
+	// YouTube 单文件连接数独立生效，不再与「下载线程数」取较小值
+	$: effectiveYoutubeConnections = effectiveGooglevideoMaxConnections;
+	// 单文件最多使用的连接数：YouTube 用上面的连接数，其它平台用下载线程数
+	$: effectiveMaxFileConnections = Math.max(effectiveDownloadThreads, effectiveYoutubeConnections);
+	// 预估最大连接数（理论峰值）= 单文件最多连接数 × 同时处理视频数 × 每视频并发分页数
+	$: effectiveConcurrentVideo = normalizeConcurrencyValue(concurrentVideo, 3);
+	$: effectiveConcurrentPage = normalizeConcurrencyValue(concurrentPage, 2);
+	$: estimatedMaxConnections =
+		effectiveMaxFileConnections * effectiveConcurrentVideo * effectiveConcurrentPage;
+
 	// 其他设置
 	let cdnSorting = false;
 	let scanDeletedVideos = false;
 	let upperPath = ''; // UP主头像保存路径
-	let favoriteQuickSubscribePath = ''; // 添加源页：收藏夹快捷订阅路径模板
-	let collectionQuickSubscribePath = ''; // 添加源页：合集快捷订阅路径模板
-	let submissionQuickSubscribePath = ''; // 添加源页：UP主投稿快捷订阅路径模板
-	let bangumiQuickSubscribePath = ''; // 添加源页：番剧快捷订阅路径模板
+
+	// 平台 × 订阅类型模板草稿（key 形如 youtube:channel）
+	let quickSubscribePathsDraft: Record<string, string> = {};
+	// 快捷订阅路径模板抽屉的当前平台标签页与保存状态
+	let quickPathTab = 'bilibili';
+	let quickPathsSaving = false;
+
+	// 保存时统一 trim/丢空值；B 站旧 6 字段也从这里取值，保证新旧字段一致
+	$: quickSubscribePayload = normalizeQuickSubscribePaths(quickSubscribePathsDraft);
+
+	$: quickSubscribeRows = PLATFORM_PATH_TEMPLATES.map((group) => ({
+		platform: group.platform,
+		label: group.label,
+		rows: group.types.map((entry) => {
+			const key = `${group.platform}:${entry.type}`;
+			return {
+				key,
+				label: entry.label,
+				value: quickSubscribePathsDraft[key] ?? ''
+			};
+		})
+	}));
+
+	function buildQuickSubscribePathsDraft(config: ConfigResponse): Record<string, string> {
+		const draft: Record<string, string> = { ...(config.quick_subscribe_paths ?? {}) };
+		const legacy = legacyQuickSubscribePathsFromConfig(config);
+		for (const group of PLATFORM_PATH_TEMPLATES) {
+			if (group.platform !== 'bilibili') continue;
+			for (const entry of group.types) {
+				const key = `${group.platform}:${entry.type}`;
+				if (draft[key]) continue;
+				const legacyValue = legacy[entry.category];
+				if (legacyValue) draft[key] = legacyValue;
+			}
+		}
+		return draft;
+	}
+
+	function updateQuickSubscribePath(key: string, value: string) {
+		quickSubscribePathsDraft = { ...quickSubscribePathsDraft, [key]: value };
+	}
+
+	function normalizeQuickSubscribePaths(draft: Record<string, string>): Record<string, string> {
+		const normalized: Record<string, string> = {};
+		for (const [key, value] of Object.entries(draft)) {
+			const trimmed = value.trim();
+			if (trimmed) normalized[key] = trimmed;
+		}
+		return normalized;
+	}
+
 	let ffmpegPath = ''; // ffmpeg可执行路径（文件或目录）
 
 	// B站凭证设置
@@ -350,9 +482,21 @@
 	let enableAria2HealthCheck = false;
 	let enableAria2AutoRestart = false;
 	let aria2HealthCheckInterval = 300;
+	let networkProxy = '';
+	let proxyTesting = false;
+	let proxyTestResult: {
+		success: boolean;
+		latency_ms: number;
+		status?: number | null;
+		error?: string | null;
+	} | null = null;
 
 	// 多P视频目录结构配置
 	let multiPageUseSeasonStructure = false;
+	let autoReorganizePages = true;
+	let filenameStrictCleaning = true;
+	let downloadStagingDir = ''; // 下载暂存目录，留空表示与目标目录相同
+	let cleaningStaging = false; // 是否正在清理下载暂存残留
 
 	// 合集目录结构配置
 	let collectionUseSeasonStructure = false;
@@ -400,6 +544,46 @@
 	let aiRenameRenameParentDir = false;
 	let aiRenameSaving = false;
 	let aiRenameClearingCache = false;
+
+	// 数据库管理
+	let databaseStatus: {
+		path: string;
+		db_size_bytes: number;
+		wal_size_bytes: number;
+		reclaimable_bytes: number;
+		tables: { table: string; rows: number; label: string }[];
+		youtube_video_status: { status: string; count: number }[];
+	} | null = null;
+	let databaseLoading = false;
+	let databaseActionRunning = false;
+	let databaseAction: {
+		action:
+			| 'clear_image_cache'
+			| 'clear_ai_history'
+			| 'clear_queue_history'
+			| 'clean_orphans'
+			| 'vacuum'
+			| 'backup'
+			| 'clean_logs';
+		label: string;
+		description: string;
+		danger: boolean;
+		keepDays: number;
+	} | null = null;
+
+	let databaseBackups: {
+		name: string;
+		path: string;
+		size_bytes: number;
+		created_at: string;
+		is_import: boolean;
+	}[] = [];
+	let databaseBackupsLoading = false;
+	let restoreTarget: { name: string; size_bytes: number; created_at: string } | null = null;
+	let restoreRunning = false;
+	let importFileInput: HTMLInputElement | undefined;
+	let importRestoreTarget: { file: File; name: string; size_bytes: number } | null = null;
+	let importRestoreRunning = false;
 
 	const defaultWebhookCustomBody = `{
   "source": "{{source}}",
@@ -450,7 +634,11 @@
 	// 变量说明
 	const variableHelp = {
 		video: [
-			{ name: '{{title}}', desc: '视频标题' },
+			{
+				name: '{{title}}',
+				desc: '视频标题（抖音/TikTok/YouTube 会自动去掉话题标签、只保留第一行）'
+			},
+			{ name: '{{title_full}}', desc: '完整原标题（仅抖音/TikTok/YouTube 可用，不做清洗）' },
 			{ name: '{{show_title}}', desc: '节目标题（与title相同）' },
 			{ name: '{{bvid}}', desc: 'BV号（视频编号）' },
 			{ name: '{{upper_name}}', desc: 'UP主名称' },
@@ -460,6 +648,17 @@
 			{ name: '{{ctime}}', desc: '视频创建时间' }
 		],
 		page: [
+			{
+				name: '{{title}}',
+				desc: '视频标题（单P/多P模板可用；抖音/TikTok/YouTube 会自动去掉话题标签、只保留第一行）'
+			},
+			{ name: '{{title_full}}', desc: '完整原标题（仅抖音/TikTok/YouTube 可用，不做清洗）' },
+			{ name: '{{bvid}}', desc: 'BV号（视频编号，单P/多P模板可用）' },
+			{ name: '{{upper_name}}', desc: 'UP主名称（单P/多P模板可用）' },
+			{ name: '{{upper_mid}}', desc: 'UP主ID（单P/多P模板可用）' },
+			{ name: '{{pubtime}}', desc: '视频发布时间（单P/多P模板可用）' },
+			{ name: '{{fav_time}}', desc: '视频收藏时间（单P/多P模板可用）' },
+			{ name: '{{show_title}}', desc: '节目标题（与title相同）' },
 			{ name: '{{ptitle}}', desc: '分页标题（页面名称）' },
 			{ name: '{{long_title}}', desc: '分页长标题（非番剧可用）' },
 			{ name: '{{pid}}', desc: '分页页号' },
@@ -487,6 +686,14 @@
 		],
 		common: [
 			{ name: '{{truncate title 10}}', desc: '截取函数示例：截取标题前10个字符' },
+			{
+				name: '{{truncate_bytes title 200}}',
+				desc: '按 UTF-8 字节截取（中文约3字节/字）：把变量字节数控制在 200 以内，避免整个文件名超过 255 字节'
+			},
+			{
+				name: '自动截断',
+				desc: '生成的文件名超过 255 字节（中文按字节计）时会自动按字节智能截断并预留后缀空间，无需手动处理'
+			},
 			{ name: '路径分隔符', desc: '支持使用 / 或 \\\\ 创建子文件夹' }
 		],
 		time: [
@@ -513,6 +720,7 @@
 		{ value: 'Quality4k', label: '4K超高清' },
 		{ value: 'Quality1080p60', label: '1080P 60fps' },
 		{ value: 'Quality1080pPLUS', label: '1080P+高码率' },
+		{ value: 'QualityAiRepair', label: '智能修复（大会员）' },
 		{ value: 'Quality1080p', label: '1080P高清' },
 		{ value: 'Quality720p', label: '720P高清' },
 		{ value: 'Quality480p', label: '480P清晰' },
@@ -620,6 +828,8 @@
 		parallelDownloadEnabled = config.parallel_download_enabled || false;
 		parallelDownloadThreads = config.parallel_download_threads || 4;
 		parallelDownloadUseAria2 = config.parallel_download_use_aria2 ?? false;
+		parallelDownloadGooglevideoMaxConnections =
+			config.parallel_download_googlevideo_max_connections ?? 16;
 
 		// 视频质量设置
 		videoMaxQuality = config.video_max_quality || 'Quality8k';
@@ -631,6 +841,7 @@
 		noDolbyAudio = config.no_dolby_audio || false;
 		noHdr = config.no_hdr || false;
 		noHires = config.no_hires || false;
+		preferDouyinOriginal = config.prefer_douyin_original ?? true;
 
 		// 弹幕设置
 		danmakuDuration = config.danmaku_duration || 15.0;
@@ -663,10 +874,7 @@
 		cdnSorting = config.cdn_sorting || false;
 		scanDeletedVideos = config.scan_deleted_videos || false;
 		upperPath = config.upper_path || '';
-		favoriteQuickSubscribePath = config.favorite_quick_subscribe_path || '';
-		collectionQuickSubscribePath = config.collection_quick_subscribe_path || '';
-		submissionQuickSubscribePath = config.submission_quick_subscribe_path || '';
-		bangumiQuickSubscribePath = config.bangumi_quick_subscribe_path || '';
+		quickSubscribePathsDraft = buildQuickSubscribePathsDraft(config);
 		ffmpegPath = config.ffmpeg_path || '';
 
 		// B站凭证设置
@@ -732,9 +940,13 @@
 		enableAria2HealthCheck = config.enable_aria2_health_check ?? false;
 		enableAria2AutoRestart = config.enable_aria2_auto_restart ?? false;
 		aria2HealthCheckInterval = config.aria2_health_check_interval ?? 300;
+		networkProxy = config.proxy ?? config.youtube_proxy ?? '';
 
 		// 多P视频目录结构配置
 		multiPageUseSeasonStructure = config.multi_page_use_season_structure ?? false;
+		autoReorganizePages = config.auto_reorganize_pages ?? true;
+		filenameStrictCleaning = config.filename_strict_cleaning ?? true;
+		downloadStagingDir = config.download_staging_dir || '';
 
 		// 合集目录结构配置
 		collectionUseSeasonStructure = config.collection_use_season_structure ?? false;
@@ -1000,6 +1212,160 @@
 		multiPageNameHasPath = hasPathSeparator(multiPageName);
 	}
 
+	// ===== 数据库管理 =====
+	function formatBytes(bytes: number): string {
+		if (!bytes || bytes <= 0) return '0 B';
+		const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+		const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+		const value = bytes / Math.pow(1024, index);
+		return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[index]}`;
+	}
+
+	async function loadDatabaseStatus() {
+		databaseLoading = true;
+		try {
+			const response = await runRequest(() => api.getDatabaseStatus(), {
+				context: '获取数据库状态失败'
+			});
+			if (response) databaseStatus = response.data;
+		} finally {
+			databaseLoading = false;
+		}
+	}
+
+	async function loadDatabaseBackups() {
+		databaseBackupsLoading = true;
+		try {
+			const response = await runRequest(() => api.getDatabaseBackups(), {
+				context: '获取数据库备份列表失败'
+			});
+			if (response) databaseBackups = response.data.backups;
+		} finally {
+			databaseBackupsLoading = false;
+		}
+	}
+
+	async function confirmRestore(backup: { name: string; size_bytes: number; created_at: string }) {
+		restoreTarget = backup;
+	}
+
+	async function runRestore() {
+		if (!restoreTarget) return;
+		const name = restoreTarget.name;
+		restoreRunning = true;
+		try {
+			const response = await runRequest(() => api.restoreDatabase(name), {
+				context: '恢复数据库失败'
+			});
+			if (response?.data?.success) {
+				toast.success('恢复已安排', { description: response.data.message });
+			} else if (response?.data) {
+				toast.error('恢复失败', { description: response.data.message });
+			}
+		} finally {
+			restoreRunning = false;
+			restoreTarget = null;
+		}
+	}
+
+	function selectImportFile() {
+		importFileInput?.click();
+	}
+
+	function onImportFilePicked(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file) return;
+		importRestoreTarget = { file, name: file.name, size_bytes: file.size };
+	}
+
+	async function runImportRestore() {
+		if (!importRestoreTarget) return;
+		const target = importRestoreTarget;
+		importRestoreRunning = true;
+		try {
+			const response = await runRequest(() => api.uploadRestoreBackup(target.file, target.name), {
+				context: '导入备份包失败'
+			});
+			if (response?.data?.success) {
+				toast.success('备份包已导入', { description: response.data.message });
+				await loadDatabaseBackups();
+			} else if (response?.data) {
+				toast.error('导入备份包失败', { description: response.data.message });
+			}
+		} finally {
+			importRestoreRunning = false;
+			importRestoreTarget = null;
+		}
+	}
+
+	function requestDatabaseAction(
+		action:
+			| 'clear_image_cache'
+			| 'clear_ai_history'
+			| 'clear_queue_history'
+			| 'clean_orphans'
+			| 'vacuum'
+			| 'backup'
+			| 'clean_logs',
+		label: string,
+		description: string,
+		danger = false,
+		keepDays = 7
+	) {
+		databaseAction = { action, label, description, danger, keepDays };
+	}
+
+	async function runDatabaseAction() {
+		if (!databaseAction) return;
+		const { action, label } = databaseAction;
+		const keepDays = action === 'clean_logs' ? databaseAction.keepDays : undefined;
+		databaseActionRunning = true;
+		try {
+			const response = await runRequest(() => api.runDatabaseMaintenance(action, keepDays), {
+				context: `${label}失败`
+			});
+			if (response?.data?.success) {
+				toast.success(`${label}成功`, { description: response.data.message });
+				await loadDatabaseStatus();
+			} else if (response?.data) {
+				toast.error(`${label}失败`, { description: response.data.message });
+			}
+		} finally {
+			databaseActionRunning = false;
+			databaseAction = null;
+		}
+	}
+
+	$: if (openSheet === 'database') {
+		loadDatabaseStatus();
+		loadDatabaseBackups();
+	}
+
+	async function handleTestProxy() {
+		proxyTesting = true;
+		proxyTestResult = null;
+		try {
+			const proxy = networkProxy.trim();
+			const response = await runRequest(() => api.testProxy(proxy || undefined), {
+				context: '测试代理失败'
+			});
+			if (!response) return;
+			proxyTestResult = response.data;
+		} finally {
+			proxyTesting = false;
+		}
+	}
+
+	// 后端对「没有任何实际变化」的保存请求返回 success=false + 这句固定文案；
+	// 按无变化处理，否则用户不改任何值点保存会看到假的「保存失败」。
+	const NO_CONFIG_CHANGE_MESSAGE = '没有提供有效的配置更新';
+
+	function isNoConfigChange(message: string | undefined): boolean {
+		return (message ?? '').trim() === NO_CONFIG_CHANGE_MESSAGE;
+	}
+
 	async function saveConfig() {
 		// 保存前验证
 		if (!validatePageName(pageName)) {
@@ -1042,6 +1408,10 @@
 				DEFAULT_CONFIG_VALUES.parallelDownloadThreads
 			),
 			parallel_download_use_aria2: parallelDownloadUseAria2,
+			parallel_download_googlevideo_max_connections: normalizeNumberInput(
+				parallelDownloadGooglevideoMaxConnections,
+				DEFAULT_CONFIG_VALUES.parallelDownloadGooglevideoMaxConnections
+			),
 			// 视频质量设置
 			video_max_quality: videoMaxQuality,
 			video_min_quality: videoMinQuality,
@@ -1052,6 +1422,7 @@
 			no_dolby_audio: noDolbyAudio,
 			no_hdr: noHdr,
 			no_hires: noHires,
+			prefer_douyin_original: preferDouyinOriginal,
 			// 弹幕设置
 			danmaku_duration: normalizeNumberInput(
 				danmakuDuration,
@@ -1126,10 +1497,14 @@
 			cdn_sorting: cdnSorting,
 			scan_deleted_videos: scanDeletedVideos,
 			upper_path: upperPath,
-			favorite_quick_subscribe_path: favoriteQuickSubscribePath,
-			collection_quick_subscribe_path: collectionQuickSubscribePath,
-			submission_quick_subscribe_path: submissionQuickSubscribePath,
-			bangumi_quick_subscribe_path: bangumiQuickSubscribePath,
+			// 兼容旧后端：6 个旧字段继续提交，并与平台表里的 B 站行保持同步
+			favorite_quick_subscribe_path: quickSubscribePayload['bilibili:favorite'] ?? '',
+			collection_quick_subscribe_path: quickSubscribePayload['bilibili:collection'] ?? '',
+			submission_quick_subscribe_path: quickSubscribePayload['bilibili:submission'] ?? '',
+			bangumi_quick_subscribe_path: quickSubscribePayload['bilibili:bangumi'] ?? '',
+			pugv_quick_subscribe_path: quickSubscribePayload['bilibili:pugv'] ?? '',
+			manga_quick_subscribe_path: quickSubscribePayload['bilibili:manga'] ?? '',
+			quick_subscribe_paths: quickSubscribePayload,
 			ffmpeg_path: ffmpegPath,
 			// UP主投稿风控配置
 			large_submission_threshold: normalizeNumberInput(
@@ -1213,6 +1588,7 @@
 				DEFAULT_CONFIG_VALUES.largeSourcePlayurlDurationMs
 			),
 			audio_only_use_low_qn_for_playurl: audioOnlyUseLowQnForPlayurl,
+			proxy: networkProxy.trim(),
 			// aria2监控配置
 			enable_aria2_health_check: enableAria2HealthCheck,
 			enable_aria2_auto_restart: enableAria2AutoRestart,
@@ -1222,6 +1598,10 @@
 			),
 			// 多P视频目录结构配置
 			multi_page_use_season_structure: multiPageUseSeasonStructure,
+			// 结构变化时自动整理已下载分页
+			auto_reorganize_pages: autoReorganizePages,
+			filename_strict_cleaning: filenameStrictCleaning,
+			download_staging_dir: downloadStagingDir.trim(),
 			// 合集目录结构配置
 			collection_use_season_structure: collectionUseSeasonStructure,
 			// 番剧目录结构配置
@@ -1259,8 +1639,62 @@
 				toast.success('保存成功', { description: response.data.message });
 			}
 			openSheet = null; // 关闭抽屉
+		} else if (isNoConfigChange(response.data.message)) {
+			toast.success('没有需要保存的更改');
+			await loadConfig();
+			openSheet = null;
 		} else {
 			toast.error('保存失败', { description: response.data.message });
+		}
+	}
+
+	// 只保存快捷订阅路径模板相关字段，避免把其它抽屉未保存的编辑一并提交
+	async function saveQuickSubscribePaths() {
+		const params: UpdateConfigRequest = {
+			favorite_quick_subscribe_path: quickSubscribePayload['bilibili:favorite'] ?? '',
+			collection_quick_subscribe_path: quickSubscribePayload['bilibili:collection'] ?? '',
+			submission_quick_subscribe_path: quickSubscribePayload['bilibili:submission'] ?? '',
+			bangumi_quick_subscribe_path: quickSubscribePayload['bilibili:bangumi'] ?? '',
+			pugv_quick_subscribe_path: quickSubscribePayload['bilibili:pugv'] ?? '',
+			manga_quick_subscribe_path: quickSubscribePayload['bilibili:manga'] ?? '',
+			quick_subscribe_paths: quickSubscribePayload
+		};
+
+		const response = await runRequest(() => api.updateConfig(params), {
+			setLoading: (value) => (quickPathsSaving = value),
+			context: '保存快捷订阅路径失败'
+		});
+		if (!response) return;
+
+		if (response.data.success) {
+			toast.success('保存成功', { description: response.data.message });
+			await loadConfig();
+			openSheet = null;
+		} else if (isNoConfigChange(response.data.message)) {
+			toast.success('没有需要保存的更改');
+			await loadConfig();
+			openSheet = null;
+		} else {
+			toast.error('保存失败', { description: response.data.message });
+		}
+	}
+
+	async function cleanupStagingResidue() {
+		cleaningStaging = true;
+		try {
+			const response = await runRequest(() => api.cleanupStagingResidue(), {
+				context: '清理暂存残留失败'
+			});
+			if (!response) return;
+			const removedBytes = response.data.removed_bytes ?? 0;
+			const cleanedRoots = response.data.cleaned_roots ?? [];
+			toast.success(`已清理 ${response.data.removed_files} 个文件`, {
+				description: `释放 ${(removedBytes / 1024 / 1024).toFixed(2)} MB${
+					cleanedRoots.length > 0 ? `，涉及 ${cleanedRoots.length} 个暂存目录` : ''
+				}`
+			});
+		} finally {
+			cleaningStaging = false;
 		}
 	}
 
@@ -1550,8 +1984,7 @@
 				| 'opensend'
 				| 'custom'
 				| 'synology_chat'
-				| undefined) ||
-			'auto';
+				| undefined) || 'auto';
 		webhookCustomBody = response.data.webhook_custom_body || '';
 		webhookSynologyChatTemplate =
 			response.data.webhook_synology_chat_template ||
@@ -1601,7 +2034,7 @@
 </script>
 
 <svelte:head>
-	<title>设置 - Bili Sync</title>
+	<title>设置 - Bili Sync-up</title>
 </svelte:head>
 
 <div class="py-2">
@@ -1863,6 +2296,85 @@
 					<p class="text-muted-foreground text-xs">
 						启用后将为多P视频创建"Season 01"子文件夹，提升媒体库兼容性（如Emby/Jellyfin）
 					</p>
+				</div>
+
+				<!-- 结构变化时自动整理已下载分页 -->
+				<div class="space-y-2">
+					<div class="flex items-center space-x-2">
+						<input
+							type="checkbox"
+							id="auto-reorganize-pages"
+							bind:checked={autoReorganizePages}
+							class="text-primary focus:ring-primary h-4 w-4 rounded border-gray-300"
+						/>
+						<Label
+							for="auto-reorganize-pages"
+							class="text-sm leading-none font-medium peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+						>
+							结构变化时自动整理已下载分页
+						</Label>
+					</div>
+					<p class="text-muted-foreground text-xs">
+						启用后，视频从单P变成多P（或目录结构模板变化）时，已下载的分页文件会自动迁入"Season
+						01"目录，避免同一视频出现混合目录结构；关闭后不再移动任何已下载文件
+					</p>
+				</div>
+
+				<!-- 文件名严格清洗 -->
+				<div class="space-y-2">
+					<div class="flex items-center space-x-2">
+						<input
+							type="checkbox"
+							id="filename-strict-cleaning"
+							bind:checked={filenameStrictCleaning}
+							class="text-primary focus:ring-primary h-4 w-4 rounded border-gray-300"
+						/>
+						<Label
+							for="filename-strict-cleaning"
+							class="text-sm leading-none font-medium peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+						>
+							文件名严格清洗
+						</Label>
+					</div>
+					<p class="text-muted-foreground text-xs">
+						启用后会去掉标题里的
+						emoji、颜文字等特殊字符，避免部分网盘/文件系统不接受这类文件名；关闭后恢复原样。只影响新下载的文件名，不会改动已下载的文件
+					</p>
+				</div>
+
+				<!-- 下载暂存目录 -->
+				<div class="space-y-2">
+					<Label for="download-staging-dir">下载暂存目录</Label>
+					<Input
+						id="download-staging-dir"
+						type="text"
+						bind:value={downloadStagingDir}
+						placeholder="留空=自动使用下载目录上一级的 .bili-sync-staging（推荐）"
+					/>
+					<p class="text-muted-foreground text-xs">
+						留空时自动把中间文件写到下载目录上一级的隐藏目录 .bili-sync-staging（例如
+						/volume1/downloads/合集 →
+						/volume1/downloads/.bili-sync-staging），上一级不可写时会退回视频源目录内部，媒体库里不会出现
+						.tmp_video / .tmp_audio / .resume
+						半成品；同一存储池内是秒级移动，跨盘会退化成一次整文件拷贝。
+						也可以填写绝对路径固定到指定目录（相对路径会被拒绝），并确保与下载目录在同一账号下可读写。
+					</p>
+					<div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+						<Button
+							type="button"
+							variant="outline"
+							size="sm"
+							onclick={cleanupStagingResidue}
+							disabled={cleaningStaging || saving}
+							class="w-full sm:w-auto"
+						>
+							<RefreshCwIcon class={cleaningStaging ? 'animate-spin' : ''} />
+							{cleaningStaging ? '清理中...' : '清理暂存残留'}
+						</Button>
+						<span class="text-muted-foreground text-xs">
+							只在没有下载任务时可用；会清空当前与历史暂存目录里的残留文件（暂存目录本身保留）
+						</span>
+					</div>
 				</div>
 
 				<!-- 合集Season结构设置 -->
@@ -2314,6 +2826,23 @@
 					<Label for="no-hires" class="text-sm">禁用Hi-Res音频</Label>
 				</div>
 			</div>
+
+			<div class="rounded-lg border bg-gray-50 p-4 dark:bg-gray-900">
+				<div class="flex items-center space-x-2">
+					<input
+						type="checkbox"
+						id="prefer-douyin-original"
+						bind:checked={preferDouyinOriginal}
+						class="text-primary focus:ring-primary h-4 w-4 rounded border-gray-300"
+					/>
+					<Label for="prefer-douyin-original" class="text-sm font-medium">
+						优先使用抖音高码率原画
+					</Label>
+				</div>
+				<p class="text-muted-foreground mt-2 pl-6 text-xs">
+					仅对抖音视频生效。原画通常保留更多细节，但文件体积可能明显增大；关闭后直接使用普通最高档。
+				</p>
+			</div>
 		</div>
 		<SheetFooter class={isMobile ? 'pb-safe border-t px-4 pt-3' : 'pb-safe border-t pt-4'}>
 			<Button type="submit" disabled={saving} class="w-full">
@@ -2368,9 +2897,27 @@
 							type="number"
 							bind:value={parallelDownloadThreads}
 							min="1"
-							max="16"
+							max="32"
 							placeholder="4"
 						/>
+						<div class="space-y-2">
+							<Label for="googlevideo-max-connections">YouTube 单文件连接数</Label>
+							<Input
+								id="googlevideo-max-connections"
+								type="number"
+								bind:value={parallelDownloadGooglevideoMaxConnections}
+								min="1"
+								max="32"
+								placeholder="16"
+							/>
+							<p class="text-muted-foreground text-xs">
+								YouTube 下载实际生效并发：
+								<span class="text-foreground font-semibold"
+									>{effectiveYoutubeConnections} 条/文件</span
+								>（独立于「下载线程数」，其它平台仍按下载线程数）
+							</p>
+							<p class="text-muted-foreground text-xs">修改只对后续新任务生效。</p>
+						</div>
 
 						<div class="flex items-center space-x-2">
 							<input
@@ -2441,6 +2988,18 @@
 						/>
 						<p class="text-muted-foreground text-sm">请求频率限制的时间窗口</p>
 					</div>
+				</div>
+
+				<div
+					class="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-800 dark:border-blue-800 dark:bg-blue-950/20 dark:text-blue-200"
+				>
+					<p class="font-medium">
+						预估最大连接数：{estimatedMaxConnections}（单文件最多 {effectiveMaxFileConnections} 条 ×
+						同时处理视频数 {effectiveConcurrentVideo} × 每视频并发分页数 {effectiveConcurrentPage}）
+					</p>
+					<p class="mt-1 opacity-80">
+						这是理论峰值，实际连接数受网络带宽和源站限制，通常达不到这个数字。
+					</p>
 				</div>
 			</div>
 
@@ -3069,6 +3628,139 @@
 				</div>
 			</Tabs.Content>
 		</Tabs.Root>
+	</div>
+</ResponsiveSheet>
+
+<!-- YouTube 登录状态设置抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'youtube_login'}
+	onOpenChange={(open) => {
+		if (!open) openSheet = null;
+	}}
+	title="YouTube 登录状态"
+	description="从电脑端登录助手或 cookies.txt 导入 yt-dlp 登录状态"
+	titleTooltip={getSettingTooltip('youtube_login')}
+	{isMobile}
+>
+	<div class="min-h-0 flex-1 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+		<YouTubeLoginPanel />
+		<div
+			class="mt-4 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/20 dark:text-blue-200"
+		>
+			登录成功后，订阅动态、喜欢的视频和稍后再看等账号来源会直接使用这里保存的登录状态。
+			添加视频源请前往“视频源管理 → YouTube 视频源 → 添加 YouTube 视频源”。
+		</div>
+	</div>
+	<SheetFooter class={isMobile ? 'pb-safe border-t px-4 pt-3' : 'pb-safe border-t px-6 pt-4'}>
+		<Button type="button" disabled={saving} class="w-full" onclick={saveConfig}>
+			{saving ? '保存中...' : '保存'}
+		</Button>
+	</SheetFooter>
+</ResponsiveSheet>
+
+<!-- 网络代理设置抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'network_proxy'}
+	onOpenChange={(open) => {
+		if (!open) openSheet = null;
+	}}
+	title="网络代理"
+	description="YouTube / TikTok 等外源平台共用的代理通道"
+	titleTooltip={getSettingTooltip('network_proxy')}
+	{isMobile}
+>
+	<div class="min-h-0 flex-1 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+		<div class="space-y-2 rounded-lg border p-4">
+			<Label for="network-proxy">网络代理地址</Label>
+			<Input
+				id="network-proxy"
+				bind:value={networkProxy}
+				placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7890"
+				autocomplete="off"
+			/>
+			<p class="text-muted-foreground text-sm">
+				YouTube 与 TikTok
+				的搜索、订阅、扫描、直链解析、视频/音频/封面/头像/字幕和直播聊天共用此代理；B站与抖音不会使用。留空关闭。
+			</p>
+			<div class="flex flex-wrap items-center gap-2 pt-1">
+				<Button
+					type="button"
+					size="sm"
+					variant="outline"
+					disabled={proxyTesting}
+					onclick={handleTestProxy}
+				>
+					{proxyTesting ? '测试中...' : '测试连通性'}
+				</Button>
+				{#if proxyTestResult}
+					{#if proxyTestResult.success}
+						<span class="text-sm text-green-600 dark:text-green-400">
+							✓ 谷歌官网连通正常，耗时 {proxyTestResult.latency_ms} ms{proxyTestResult.status
+								? `（HTTP ${proxyTestResult.status}）`
+								: ''}
+						</span>
+					{:else}
+						<span class="text-sm text-red-600 dark:text-red-400">
+							✗ 谷歌官网连接失败{proxyTestResult.error ? `：${proxyTestResult.error}` : ''}
+						</span>
+					{/if}
+				{/if}
+			</div>
+		</div>
+		<div
+			class="mt-4 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/20 dark:text-blue-200"
+		>
+			后续接入其他外源平台时可直接复用此代理通道。
+		</div>
+	</div>
+	<SheetFooter class={isMobile ? 'pb-safe border-t px-4 pt-3' : 'pb-safe border-t px-6 pt-4'}>
+		<Button type="button" disabled={saving} class="w-full" onclick={saveConfig}>
+			{saving ? '保存中...' : '保存网络代理'}
+		</Button>
+	</SheetFooter>
+</ResponsiveSheet>
+
+<!-- 抖音登录状态设置抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'douyin_login'}
+	onOpenChange={(open) => {
+		if (!open) openSheet = null;
+	}}
+	title="抖音登录状态"
+	description="从电脑端登录助手或 cookies.txt 导入抖音 Cookie"
+	titleTooltip={getSettingTooltip('douyin_login')}
+	{isMobile}
+>
+	<div class="min-h-0 flex-1 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+		<DouyinLoginPanel />
+		<div
+			class="mt-4 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/20 dark:text-blue-200"
+		>
+			导入后可搜索抖音作者、选择历史作品并持续扫描新作品。媒体仍使用项目现有统一下载器、画质设置、路径模板、封面与
+			NFO 链路。
+		</div>
+	</div>
+</ResponsiveSheet>
+
+<!-- TikTok 登录状态设置抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'tiktok_login'}
+	onOpenChange={(open) => {
+		if (!open) openSheet = null;
+	}}
+	title="TikTok 登录状态"
+	description="从电脑浏览器导出的 cookies.txt 导入 TikTok 登录状态"
+	titleTooltip={getSettingTooltip('tiktok_login')}
+	{isMobile}
+>
+	<div class="min-h-0 flex-1 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+		<TikTokLoginPanel />
+		<div
+			class="mt-4 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/20 dark:text-blue-200"
+		>
+			TikTok 作者主页公开内容无需登录即可同步；导入登录状态后，作者扫描会携带该
+			Cookie，可访问需要登录才可见的私密/受限内容，且不会与 YouTube、抖音的 Cookie 混用。
+		</div>
 	</div>
 </ResponsiveSheet>
 
@@ -3878,59 +4570,6 @@
 					<p class="text-muted-foreground text-sm">UP主头像和person.nfo文件的保存目录路径</p>
 				</div>
 
-				<div class="space-y-4">
-					<div class="space-y-1">
-						<h4 class="text-sm font-medium">快捷订阅路径模板</h4>
-						<p class="text-muted-foreground text-sm">
-							添加收藏夹、合集、UP主投稿、番剧源时可直接带出保存路径。支持使用 <code
-								>{'{{name}}'}</code
-							>
-							代表源名称。
-						</p>
-					</div>
-
-					<div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-						<div class="space-y-2">
-							<Label for="favorite-quick-subscribe-path">收藏夹快捷订阅路径模板</Label>
-							<Input
-								id="favorite-quick-subscribe-path"
-								type="text"
-								bind:value={favoriteQuickSubscribePath}
-								placeholder={'/Downloads/收藏夹/{{name}}'}
-							/>
-						</div>
-
-						<div class="space-y-2">
-							<Label for="collection-quick-subscribe-path">合集快捷订阅路径模板</Label>
-							<Input
-								id="collection-quick-subscribe-path"
-								type="text"
-								bind:value={collectionQuickSubscribePath}
-								placeholder={'/Downloads/合集/{{name}}'}
-							/>
-						</div>
-
-						<div class="space-y-2 md:col-span-2">
-							<Label for="submission-quick-subscribe-path">UP主投稿快捷订阅路径模板</Label>
-							<Input
-								id="submission-quick-subscribe-path"
-								type="text"
-								bind:value={submissionQuickSubscribePath}
-								placeholder={'/Downloads/UP投稿/{{name}}'}
-							/>
-						</div>
-						<div class="space-y-2 md:col-span-2">
-							<Label for="bangumi-quick-subscribe-path">番剧快捷订阅路径模板</Label>
-							<Input
-								id="bangumi-quick-subscribe-path"
-								type="text"
-								bind:value={bangumiQuickSubscribePath}
-								placeholder={'/Downloads/番剧/{{name}}'}
-							/>
-						</div>
-					</div>
-				</div>
-
 				<div class="space-y-2">
 					<Label for="ffmpeg-path">ffmpeg 路径（Windows 可选）</Label>
 					<Input
@@ -3975,6 +4614,95 @@
 			</Button>
 		</SheetFooter>
 	</form>
+</ResponsiveSheet>
+
+<!-- 快捷订阅路径模板抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'quick_paths'}
+	onOpenChange={(open) => {
+		if (!open) {
+			openSheet = null;
+			// 关闭时以服务端配置为准重同步草稿，避免下次打开看到未保存的旧输入
+			if (config) quickSubscribePathsDraft = buildQuickSubscribePathsDraft(config);
+		}
+	}}
+	title="快捷订阅路径模板"
+	description="按平台和订阅类型配置添加源时的默认保存路径"
+	titleTooltip={getSettingTooltip('quick_paths')}
+	{isMobile}
+>
+	<div class="flex flex-col {isMobile ? 'h-[calc(90vh-8rem)]' : 'h-[calc(100vh-12rem)]'}">
+		<div class="min-h-0 flex-1 space-y-6 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+			<p class="text-muted-foreground text-sm">
+				添加源时按「平台 + 订阅类型」带出保存路径，留空则不自动带入。支持使用 <code
+					>{'{{name}}'}</code
+				>
+				代表源名称。
+			</p>
+
+			<Tabs.Root bind:value={quickPathTab}>
+				<Tabs.List class="grid w-full grid-cols-4">
+					{#each PLATFORM_PATH_TEMPLATES as platform (platform.platform)}
+						<Tabs.Trigger value={platform.platform}>{platform.label}</Tabs.Trigger>
+					{/each}
+				</Tabs.List>
+
+				{#each quickSubscribeRows as group (group.platform)}
+					<Tabs.Content value={group.platform} class="mt-4">
+						<div class="overflow-hidden rounded-lg border">
+							<div
+								class="bg-muted/50 text-muted-foreground grid grid-cols-1 gap-2 border-b px-3 py-2 text-xs font-medium md:grid-cols-[10rem_1fr_10rem]"
+							>
+								<span>订阅类型</span>
+								<span>路径模板</span>
+								<span class="hidden md:block">说明</span>
+							</div>
+							<div class="divide-y">
+								{#each group.rows as row (row.key)}
+									<div
+										class="grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[10rem_1fr_10rem]"
+									>
+										<Label for={`quick-path-${row.key.replace(':', '-')}`} class="text-sm">
+											{row.label}
+										</Label>
+										<Input
+											id={`quick-path-${row.key.replace(':', '-')}`}
+											type="text"
+											value={row.value}
+											placeholder={'/Downloads/{{name}}'}
+											oninput={(event) =>
+												updateQuickSubscribePath(
+													row.key,
+													(event.currentTarget as HTMLInputElement).value
+												)}
+										/>
+										<span class="text-muted-foreground hidden text-xs md:block">
+											<code>{'{{name}}'}</code> 代表源名称
+										</span>
+									</div>
+								{/each}
+							</div>
+						</div>
+					</Tabs.Content>
+				{/each}
+			</Tabs.Root>
+
+			<p class="text-muted-foreground text-sm">
+				按平台和订阅类型分别配置；只影响新添加的源，已有源继续使用添加时确定的路径。
+			</p>
+		</div>
+		<SheetFooter class={isMobile ? 'pb-safe border-t px-4 pt-3' : 'pb-safe border-t px-6 pt-4'}>
+			<Button
+				id="save-quick-paths"
+				type="button"
+				onclick={saveQuickSubscribePaths}
+				disabled={quickPathsSaving}
+				class="w-full"
+			>
+				{quickPathsSaving ? '保存中...' : '保存路径模板'}
+			</Button>
+		</SheetFooter>
+	</div>
 </ResponsiveSheet>
 
 <!-- 推送通知设置抽屉片段 -->
@@ -4220,8 +4948,15 @@
 								<p>&#123;&#123;channel&#125;&#125;：当前通知渠道名称，例如 webhook</p>
 								<p>&#123;&#123;event&#125;&#125;：事件类型，例如 test_notification</p>
 								<p>&#123;&#123;sent_at&#125;&#125;：发送时间</p>
-								<p>可填写 JSON、<code>application/x-www-form-urlencoded</code> 或任意原始文本；不会限制消息类型。</p>
-								<p>JSON 模板继续兼容原有安全替换；其他格式按原文本替换占位符。原始模板还支持 <code>&#123;&#123;title_json&#125;&#125;</code> 和 <code>&#123;&#123;title_urlencoded&#125;&#125;</code>（其他字段同理）。</p>
+								<p>
+									可填写 JSON、<code>application/x-www-form-urlencoded</code> 或任意原始文本；不会限制消息类型。
+								</p>
+								<p>
+									JSON 模板继续兼容原有安全替换；其他格式按原文本替换占位符。原始模板还支持 <code
+										>&#123;&#123;title_json&#125;&#125;</code
+									>
+									和 <code>&#123;&#123;title_urlencoded&#125;&#125;</code>（其他字段同理）。
+								</p>
 							</div>
 						</div>
 					{/if}
@@ -4249,9 +4984,20 @@
 								class="font-mono text-xs"
 							/>
 							<div class="text-muted-foreground space-y-1 text-sm">
-								<p>这是纯文本模板，不会按 Markdown 解析；可直接使用群晖表情短码，例如 <code>:loudspeaker:</code>、<code>:mailbox_closed:</code>。</p>
-								<p>支持占位符：&#123;&#123;title&#125;&#125;、&#123;&#123;content&#125;&#125;、&#123;&#123;source&#125;&#125;、&#123;&#123;channel&#125;&#125;、&#123;&#123;event&#125;&#125;、&#123;&#123;sent_at&#125;&#125;；&#123;&#123;content&#125;&#125; 会自动移除 Markdown 标记。</p>
-								<p>留空时使用默认模板：<code>:loudspeaker: ------&#123;&#123;title&#125;&#125;------ :loudspeaker:</code> 后换行显示正文。</p>
+								<p>
+									这是纯文本模板，不会按 Markdown 解析；可直接使用群晖表情短码，例如 <code
+										>:loudspeaker:</code
+									>、<code>:mailbox_closed:</code>。
+								</p>
+								<p>
+									支持占位符：&#123;&#123;title&#125;&#125;、&#123;&#123;content&#125;&#125;、&#123;&#123;source&#125;&#125;、&#123;&#123;channel&#125;&#125;、&#123;&#123;event&#125;&#125;、&#123;&#123;sent_at&#125;&#125;；&#123;&#123;content&#125;&#125;
+									会自动移除 Markdown 标记。
+								</p>
+								<p>
+									留空时使用默认模板：<code
+										>:loudspeaker: ------&#123;&#123;title&#125;&#125;------ :loudspeaker:</code
+									> 后换行显示正文。
+								</p>
 							</div>
 						</div>
 					{/if}
@@ -4486,7 +5232,7 @@
 			>
 				<h4 class="mb-3 font-medium text-purple-800 dark:text-purple-400">推送内容示例</h4>
 				<div class="space-y-2 font-mono text-sm text-purple-700 dark:text-purple-300">
-					<p><strong>标题：</strong>Bili Sync 扫描完成</p>
+					<p><strong>标题：</strong>Bili Sync-up 扫描完成</p>
 					<p><strong>内容：</strong></p>
 					<div class="ml-4 space-y-1">
 						<p>📊 扫描摘要</p>
@@ -4938,3 +5684,440 @@
 		</SheetFooter>
 	</form>
 </ResponsiveSheet>
+
+<!-- 数据库管理抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'database'}
+	onOpenChange={(open) => {
+		if (!open) openSheet = null;
+	}}
+	title="数据库管理"
+	description="查看数据库状态，清理缓存与孤立记录"
+	titleTooltip={getSettingTooltip('database')}
+	{isMobile}
+>
+	<div class="flex flex-col {isMobile ? 'h-[calc(90vh-8rem)]' : 'h-[calc(100vh-12rem)]'}">
+		<div class="min-h-0 flex-1 space-y-6 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+			{#if databaseLoading && !databaseStatus}
+				<div class="flex justify-center py-12">
+					<Loading />
+				</div>
+			{:else if databaseStatus}
+				<!-- 数据库信息 -->
+				<div class="space-y-3">
+					<h3 class="text-base font-semibold">数据库信息</h3>
+					<div class="rounded-lg border p-4">
+						<div class="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+							<div>
+								<span class="text-muted-foreground">主库大小：</span>
+								<span class="font-medium">{formatBytes(databaseStatus.db_size_bytes)}</span>
+							</div>
+							<div>
+								<span class="text-muted-foreground">WAL：</span>
+								<span class="font-medium">{formatBytes(databaseStatus.wal_size_bytes)}</span>
+							</div>
+							<div>
+								<span class="text-muted-foreground">可回收空间：</span>
+								<span class="font-medium">{formatBytes(databaseStatus.reclaimable_bytes)}</span>
+							</div>
+						</div>
+						<p class="text-muted-foreground mt-2 text-xs break-all">{databaseStatus.path}</p>
+						{#if databaseStatus.reclaimable_bytes > 1024 * 1024}
+							<div
+								class="mt-2 rounded-md bg-amber-100 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+							>
+								可回收空间较大，建议执行「压缩数据库」释放磁盘空间。
+							</div>
+						{/if}
+					</div>
+				</div>
+
+				<!-- 数据量统计 -->
+				<div class="space-y-3">
+					<h3 class="text-base font-semibold">数据量统计</h3>
+					<div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+						{#each databaseStatus.tables as stat (stat.table)}
+							<div class="rounded-lg border p-3">
+								<p class="text-muted-foreground text-xs">{stat.label}</p>
+								<p class="mt-1 text-lg font-semibold">{stat.rows}</p>
+							</div>
+						{/each}
+					</div>
+					{#if databaseStatus.youtube_video_status.length > 0}
+						<div class="flex flex-wrap items-center gap-2">
+							<span class="text-muted-foreground text-xs">YouTube 视频状态：</span>
+							{#each databaseStatus.youtube_video_status as item (item.status)}
+								<Badge variant="secondary">{item.status}：{item.count}</Badge>
+							{/each}
+						</div>
+					{/if}
+				</div>
+
+				<!-- 维护操作 -->
+				<div class="space-y-3">
+					<h3 class="text-base font-semibold">维护操作</h3>
+					<div class="space-y-2">
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'clear_image_cache',
+									'清理图片代理缓存',
+									'清空网页图片代理缓存，图片将按需重新拉取。'
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">清理图片代理缓存</p>
+								<p class="text-muted-foreground text-xs">清空 image_proxy_cache 表</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'clear_ai_history',
+									'清理 AI 对话历史',
+									'清空 AI 重命名使用的历史对话记录，不影响已完成的命名。'
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">清理 AI 对话历史</p>
+								<p class="text-muted-foreground text-xs">清空 ai_conversation_history 表</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'clear_queue_history',
+									'清理任务队列历史',
+									'删除已经完成或失败的任务队列记录（删除来源/添加来源等历史任务）。'
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">清理任务队列历史</p>
+								<p class="text-muted-foreground text-xs">删除已完成/失败的任务队列记录</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'clean_orphans',
+									'清理孤立记录',
+									'删除来源已删除但仍保留在数据库里的 YouTube 视频记录，以及无主分P记录。',
+									true
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">清理孤立记录</p>
+								<p class="text-muted-foreground text-xs">来源已删除的 YouTube 视频 / 无主分P</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'vacuum',
+									'压缩数据库',
+									'执行 VACUUM 回收删除数据后留下的磁盘空间，可能需要几秒到几十秒。'
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">压缩数据库</p>
+								<p class="text-muted-foreground text-xs">
+									回收可释放空间（当前约 {formatBytes(databaseStatus.reclaimable_bytes)}）
+								</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'backup',
+									'备份数据库',
+									'生成一份完整数据库快照到配置目录（data-backup-时间戳.sqlite），不影响当前运行。'
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">备份数据库</p>
+								<p class="text-muted-foreground text-xs">VACUUM INTO 快照，不锁库</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+						<button
+							type="button"
+							class="hover:bg-accent flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors"
+							onclick={() =>
+								requestDatabaseAction(
+									'clean_logs',
+									'清理旧日志',
+									'删除保留期以外的旧日志文件，释放磁盘空间；保留天数可在确认框中自由调整（1-365 天），当前正在写入的日志不受影响。',
+									false,
+									7
+								)}
+						>
+							<div>
+								<p class="text-sm font-medium">清理旧日志</p>
+								<p class="text-muted-foreground text-xs">保留最近 7 天的 logs/*.csv</p>
+							</div>
+							<span class="text-muted-foreground text-xs">→</span>
+						</button>
+					</div>
+				</div>
+
+				<!-- 数据库备份与恢复 -->
+				<div class="space-y-3">
+					<div class="rounded-lg border p-3">
+						<div class="flex items-center justify-between gap-3">
+							<div class="min-w-0">
+								<p class="text-sm font-medium">导入备份包</p>
+								<p class="text-muted-foreground text-xs">
+									选择其他电脑导出的 .sqlite
+									备份文件，导入后即可恢复；外部备份也会保留在本机备份列表中。
+								</p>
+							</div>
+							<input
+								bind:this={importFileInput}
+								type="file"
+								accept=".sqlite,.db"
+								class="hidden"
+								onchange={onImportFilePicked}
+							/>
+							<button
+								type="button"
+								class="hover:bg-accent flex-shrink-0 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+								onclick={selectImportFile}
+							>
+								选择文件
+							</button>
+						</div>
+					</div>
+					<div class="flex items-center justify-between">
+						<h3 class="text-base font-semibold">数据库备份</h3>
+						<button
+							type="button"
+							class="text-muted-foreground hover:text-foreground text-xs transition-colors"
+							onclick={loadDatabaseBackups}
+							disabled={databaseBackupsLoading}
+						>
+							{databaseBackupsLoading ? '刷新中...' : '刷新列表'}
+						</button>
+					</div>
+					{#if databaseBackups.length === 0}
+						<div
+							class="text-muted-foreground rounded-lg border border-dashed p-4 text-center text-sm"
+						>
+							暂无备份。点击上方「备份数据库」生成一份快照。
+						</div>
+					{:else}
+						<div class="space-y-2">
+							{#each databaseBackups as backup (backup.name)}
+								<div
+									class="hover:bg-accent flex items-center justify-between rounded-lg border p-3 transition-colors"
+								>
+									<div class="min-w-0">
+										<p class="truncate font-mono text-sm">
+											{backup.name}
+											{#if backup.is_import}
+												<span
+													class="ml-2 rounded bg-blue-500/15 px-1.5 py-0.5 text-xs font-normal text-blue-600 dark:text-blue-400"
+													>外部导入</span
+												>
+											{/if}
+										</p>
+										<p class="text-muted-foreground text-xs">
+											{formatBytes(backup.size_bytes)} · {backup.created_at}
+										</p>
+									</div>
+									<button
+										type="button"
+										class="text-destructive hover:text-destructive/80 border-destructive/40 flex-shrink-0 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+										onclick={() => confirmRestore(backup)}
+									>
+										恢复
+									</button>
+								</div>
+							{/each}
+						</div>
+						<p class="text-muted-foreground text-xs">
+							恢复会替换当前数据库，重启后生效；恢复前会自动保留一份当前库的快照（data.sqlite.pre-restore-*）。
+						</p>
+					{/if}
+				</div>
+			{/if}
+		</div>
+		<SheetFooter class={isMobile ? 'pb-safe border-t px-4 pt-3' : 'pb-safe border-t pt-4'}>
+			<Button
+				type="button"
+				variant="outline"
+				onclick={loadDatabaseStatus}
+				disabled={databaseLoading}
+				class="w-full"
+			>
+				{databaseLoading ? '刷新中...' : '刷新统计'}
+			</Button>
+		</SheetFooter>
+	</div>
+</ResponsiveSheet>
+
+<!-- 数据库维护确认对话框 -->
+<AlertDialog.Root
+	open={!!databaseAction}
+	onOpenChange={(open) => {
+		if (!open) databaseAction = null;
+	}}
+>
+	<AlertDialog.Content class="max-w-md">
+		<AlertDialog.Header>
+			<AlertDialog.Title class={databaseAction?.danger ? 'text-destructive dark:text-red-400' : ''}>
+				{databaseAction?.label}
+			</AlertDialog.Title>
+			<AlertDialog.Description>{databaseAction?.description}</AlertDialog.Description>
+			{#if databaseAction?.action === 'clean_logs'}
+				<div class="mt-3 flex items-center gap-2">
+					<label for="keep-log-days" class="text-muted-foreground text-sm whitespace-nowrap"
+						>保留天数</label
+					>
+					<input
+						id="keep-log-days"
+						type="number"
+						min="1"
+						max="365"
+						value={databaseAction.keepDays}
+						oninput={(e) => {
+							const value = Number((e.currentTarget as HTMLInputElement).value);
+							if (databaseAction) databaseAction.keepDays = value >= 1 ? Math.min(value, 365) : 1;
+						}}
+						class="border-input bg-background w-28 rounded-md border px-3 py-1.5 text-sm"
+					/>
+					<span class="text-muted-foreground text-xs">删除更早的日志文件</span>
+				</div>
+			{/if}
+		</AlertDialog.Header>
+		<AlertDialog.Footer class="flex justify-end gap-3 pt-4">
+			<button
+				type="button"
+				class="hover:bg-accent rounded-md border px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+				disabled={databaseActionRunning}
+				onclick={() => (databaseAction = null)}
+			>
+				取消
+			</button>
+			<button
+				type="button"
+				class="rounded-md border border-transparent bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+				disabled={databaseActionRunning}
+				onclick={runDatabaseAction}
+			>
+				{databaseActionRunning ? '执行中...' : '确认执行'}
+			</button>
+		</AlertDialog.Footer>
+	</AlertDialog.Content>
+</AlertDialog.Root>
+
+<!-- 数据库恢复确认对话框 -->
+<AlertDialog.Root
+	open={!!restoreTarget}
+	onOpenChange={(open) => {
+		if (!open) restoreTarget = null;
+	}}
+>
+	<AlertDialog.Content class="max-w-md">
+		<AlertDialog.Header>
+			<AlertDialog.Title class="text-destructive dark:text-red-400">恢复数据库</AlertDialog.Title>
+			<AlertDialog.Description>
+				<p class="mb-2">确定要用以下备份替换当前数据库吗？</p>
+				<div class="bg-muted/50 rounded-md border p-3 font-mono text-xs">
+					<p class="break-all">{restoreTarget?.name}</p>
+					<p class="text-muted-foreground mt-1">
+						{formatBytes(restoreTarget?.size_bytes ?? 0)} · {restoreTarget?.created_at}
+					</p>
+				</div>
+				<div
+					class="mt-3 rounded-md bg-amber-100 px-3 py-2 text-sm text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+				>
+					<strong>注意：</strong
+					>恢复将在重启后生效。当前数据库会先自动保留一份快照，但请确认无需保留其它数据。
+				</div>
+			</AlertDialog.Description>
+		</AlertDialog.Header>
+		<AlertDialog.Footer class="flex justify-end gap-3 pt-4">
+			<button
+				type="button"
+				class="hover:bg-accent rounded-md border px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+				disabled={restoreRunning}
+				onclick={() => (restoreTarget = null)}
+			>
+				取消
+			</button>
+			<button
+				type="button"
+				class="rounded-md border border-transparent bg-red-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+				disabled={restoreRunning}
+				onclick={runRestore}
+			>
+				{restoreRunning ? '安排中...' : '确认恢复'}
+			</button>
+		</AlertDialog.Footer>
+	</AlertDialog.Content>
+</AlertDialog.Root>
+<!-- 数据库导入备份确认对话框 -->
+<AlertDialog.Root
+	open={!!importRestoreTarget}
+	onOpenChange={(open) => {
+		if (!open) importRestoreTarget = null;
+	}}
+>
+	<AlertDialog.Content class="max-w-md">
+		<AlertDialog.Header>
+			<AlertDialog.Title class="text-destructive dark:text-red-400"
+				>导入备份包并恢复</AlertDialog.Title
+			>
+			<AlertDialog.Description>
+				<p class="mb-2">确定要导入以下备份包并替换当前数据库吗？</p>
+				<div class="bg-muted/50 rounded-md border p-3 font-mono text-xs">
+					<p class="break-all">{importRestoreTarget?.name}</p>
+					<p class="text-muted-foreground mt-1">
+						{formatBytes(importRestoreTarget?.size_bytes ?? 0)}
+					</p>
+				</div>
+				<div
+					class="mt-3 rounded-md bg-amber-100 px-3 py-2 text-sm text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+				>
+					<strong>注意：</strong
+					>导入后会校验备份包有效性，恢复将在重启后生效。当前数据库会先自动保留一份快照，但请确认无需保留其它数据。
+				</div>
+			</AlertDialog.Description>
+		</AlertDialog.Header>
+		<AlertDialog.Footer class="flex justify-end gap-3 pt-4">
+			<button
+				type="button"
+				class="hover:bg-accent rounded-md border px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+				disabled={importRestoreRunning}
+				onclick={() => (importRestoreTarget = null)}
+			>
+				取消
+			</button>
+			<button
+				type="button"
+				class="rounded-md border border-transparent bg-red-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+				disabled={importRestoreRunning}
+				onclick={runImportRestore}
+			>
+				{importRestoreRunning ? '导入中...' : '确认导入并恢复'}
+			</button>
+		</AlertDialog.Footer>
+	</AlertDialog.Content>
+</AlertDialog.Root>

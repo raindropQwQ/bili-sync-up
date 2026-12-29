@@ -1,11 +1,11 @@
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures::stream::FuturesUnordered;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use prost::Message;
 use reqwest::{Method, StatusCode};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,10 @@ use crate::bilibili::analyzer::PageAnalyzer;
 use crate::bilibili::client::BiliClient;
 use crate::bilibili::credential::encoded_query;
 use crate::bilibili::danmaku::{DanmakuElem, DmSegMobileReply};
-use crate::bilibili::subtitle::{SubTitle, SubTitleBody, SubTitleInfo, SubTitlesInfo, SubtitleDownloadOptions};
+use crate::bilibili::subtitle::{
+    keep_successful, pending_ai_subtitle_for_login, SubTitle, SubTitleBody, SubTitleInfo, SubTitlesInfo,
+    SubtitleDownloadOptions, SubtitleFetchOutcome,
+};
 use crate::bilibili::{Validate, VideoInfo, MIXIN_KEY};
 use crate::hardware::HardwareFingerprint;
 use crate::http::headers::create_api_headers;
@@ -29,7 +32,34 @@ static DATA: &[char] = &[
     'm', 'U', 'S', 'D', 'Q', 'X', '9', 'R', 'd', 'o', 'Z', 'f',
 ];
 
-const PLAYURL_QUALITY_LEVELS: [u32; 10] = [127, 126, 125, 120, 116, 112, 80, 64, 32, 16];
+/// 画质回退列表（高 → 低），请求 playurl 时按此顺序逐个尝试。
+///
+/// 新增画质必须同步这里：`100` 是番剧「智能修复」（大会员专属），只有在番剧 playurl
+/// 的 fnval 带上 8192 位（见 [`BANGUMI_PLAYURL_FNVAL`]）时接口才会返回该档。
+const PLAYURL_QUALITY_LEVELS: [u32; 11] = [127, 126, 125, 120, 116, 112, 100, 80, 64, 32, 16];
+
+/// 番剧 playurl（`pgc/player/web/playurl`）的 fnval。
+///
+/// `12240 = 4048 + 8192`，其中 8192 是「是否需求智能修复」位：不带这一位时接口只返回
+/// `accept_quality=[64,32,16]`，带上后才会多出 qn=100。**只有番剧这条 playurl 使用**；
+/// 普通视频 `/x/player/wbi/playurl` 与课程 pugv 的 fnval 仍是 4048，不要一起改。
+const BANGUMI_PLAYURL_FNVAL: &str = "12240";
+const PLAYURL_RISK_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// 播放请求在批量重置/下载时可能短时间触发 B 站出口 IP 风控。
+/// 一旦收到 v_voucher，所有待发起的 playurl 请求统一静默一段时间，
+/// 避免并发任务继续放大风控并刷出成百上千条失败。
+static PLAYURL_RISK_COOLDOWN_UNTIL: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+
+/// `/x/player/(wbi/)v2` 在字幕仅对登录用户开放时会带上这个标记。
+/// 不同接口版本下它可能是 bool 也可能是 0/1，两种都兼容。
+fn subtitle_login_required(res: &serde_json::Value) -> bool {
+    match &res["data"]["need_login_subtitle"] {
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::Number(value) => value.as_f64().unwrap_or(0.0) != 0.0,
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayurlRateLimitConfig {
@@ -90,8 +120,40 @@ pub async fn with_playurl_rate_limit<T>(config: Option<PlayurlRateLimitConfig>, 
 }
 
 async fn wait_for_scoped_playurl_rate_limit() {
+    wait_for_playurl_risk_cooldown().await;
     if let Ok(Some(limiter)) = PLAYURL_RATE_LIMITER.try_with(Clone::clone) {
         limiter.acquire().await;
+    }
+}
+
+async fn wait_for_playurl_risk_cooldown() {
+    loop {
+        let remaining = {
+            let cooldown_until = PLAYURL_RISK_COOLDOWN_UNTIL.lock().await;
+            cooldown_until
+                .as_ref()
+                .and_then(|until| until.checked_duration_since(Instant::now()))
+        };
+
+        match remaining {
+            Some(remaining) if !remaining.is_zero() => {
+                tracing::debug!("playurl 风控冷却中，等待 {:?} 后继续", remaining);
+                tokio::time::sleep(remaining).await;
+            }
+            _ => break,
+        }
+    }
+}
+
+async fn activate_playurl_risk_cooldown() {
+    let next_until = Instant::now() + PLAYURL_RISK_COOLDOWN;
+    let mut cooldown_until = PLAYURL_RISK_COOLDOWN_UNTIL.lock().await;
+    if cooldown_until.is_none_or(|until| until < next_until) {
+        *cooldown_until = Some(next_until);
+        tracing::warn!(
+            "playurl 已触发 v_voucher，全局暂停播放请求 {} 秒",
+            PLAYURL_RISK_COOLDOWN.as_secs()
+        );
     }
 }
 
@@ -111,6 +173,12 @@ fn build_playurl_quality_fallback_levels(mut max_qn: u32, mut min_qn: u32) -> Ve
     } else {
         levels
     }
+}
+
+/// 质量回退列表的字符串形式：playurl 的 `qn` 参数是字符串，而回退列表是数值常量，
+/// 统一从 [`PLAYURL_QUALITY_LEVELS`] 派生，避免两处硬编码数组以后再次漂移。
+fn playurl_quality_level_strings() -> Vec<String> {
+    PLAYURL_QUALITY_LEVELS.iter().map(u32::to_string).collect()
 }
 
 fn is_not_found_like_message(message: &str) -> bool {
@@ -188,7 +256,7 @@ pub struct VideoChapter {
 
 impl<'a> Video<'a> {
     pub fn new(client: &'a BiliClient, bvid: String) -> Self {
-        let aid = bvid_to_aid(&bvid).to_string();
+        let aid = aid_from_bvid_or_av(&bvid);
         Self { client, aid, bvid }
     }
 
@@ -636,7 +704,7 @@ impl<'a> Video<'a> {
     /// 带质量回退的页面分析器获取
     pub async fn get_page_analyzer_with_fallback(&self, page: &PageInfo) -> Result<PageAnalyzer> {
         // 质量回退列表：从最高到最低，恢复原始顺序
-        let quality_levels = ["127", "126", "125", "120", "116", "112", "80", "64", "32", "16"];
+        let quality_levels = playurl_quality_level_strings();
 
         for (attempt, qn) in quality_levels.iter().enumerate() {
             tracing::debug!(
@@ -1120,7 +1188,7 @@ impl<'a> Video<'a> {
         // 生成弹幕防挡参数（使用会话固定的硬件指纹）
         let dm_img_str = hardware.generate_dm_img_str();
         let dm_cover_img_str = hardware.generate_dm_cover_img_str();
-        let dm_img_list = fingerprint.generate_dm_img_list(page.duration as u32);
+        let dm_img_list = fingerprint.generate_dm_img_list(page.duration);
         let dm_img_inter = fingerprint.generate_dm_img_inter();
 
         // 增强的API参数配置，包含硬件指纹和弹幕防挡参数
@@ -1132,7 +1200,6 @@ impl<'a> Video<'a> {
             ("fnval", "4048"),                               // 恢复原始fnval值
             ("fourk", "1"),                                  // 启用4K支持
             ("voice_balance", "1"),                          // 音频平衡
-            ("gaia_source", "pre-load"),                     // Gaia预加载
             ("isGaiaAvoided", "true"),                       // Gaia避免策略
             ("web_location", "1315873"),                     // 网页位置标识
             ("dm_img_str", dm_img_str.as_str()),             // WebGL信息
@@ -1159,7 +1226,7 @@ impl<'a> Video<'a> {
         let res = loop {
             let request = self
                 .client
-                .request(Method::GET, request_url)
+                .playurl_request(Method::GET, request_url)
                 .await
                 .query(&encoded_params)
                 .headers(create_api_headers());
@@ -1261,6 +1328,7 @@ impl<'a> Video<'a> {
                     "v_voucher响应详情: {}",
                     serde_json::to_string_pretty(&res["data"]).unwrap_or_else(|_| "无法序列化".to_string())
                 );
+                activate_playurl_risk_cooldown().await;
                 return Err(crate::bilibili::BiliError::RiskControlVerificationRequired(v_voucher.to_string()).into());
             }
         }
@@ -1301,7 +1369,7 @@ impl<'a> Video<'a> {
     /// 带质量回退的番剧页面分析器获取
     pub async fn get_bangumi_page_analyzer_with_fallback(&self, page: &PageInfo, ep_id: &str) -> Result<PageAnalyzer> {
         // 质量回退列表：从最高到最低，恢复原始顺序
-        let quality_levels = ["127", "126", "125", "120", "116", "112", "80", "64", "32", "16"];
+        let quality_levels = playurl_quality_level_strings();
 
         for (attempt, qn) in quality_levels.iter().enumerate() {
             tracing::debug!(
@@ -1513,7 +1581,7 @@ impl<'a> Video<'a> {
         // 生成弹幕防挡参数（使用会话固定的硬件指纹）
         let dm_img_str = hardware.generate_dm_img_str();
         let dm_cover_img_str = hardware.generate_dm_cover_img_str();
-        let dm_img_list = fingerprint.generate_dm_img_list(page.duration as u32);
+        let dm_img_list = fingerprint.generate_dm_img_list(page.duration);
         let dm_img_inter = fingerprint.generate_dm_img_inter();
 
         // 增强的番剧API参数配置，包含硬件指纹和弹幕防挡参数
@@ -1522,16 +1590,15 @@ impl<'a> Video<'a> {
             ("cid", cid_string.as_str()),
             ("qn", qn), // 使用指定的质量参数
             ("otype", "json"),
-            ("fnval", "4048"),                               // 恢复原始fnval值
-            ("fourk", "1"),                                  // 启用4K支持
-            ("voice_balance", "1"),                          // 音频平衡
-            ("gaia_source", "pre-load"),                     // Gaia预加载
-            ("isGaiaAvoided", "true"),                       // Gaia避免策略
-            ("web_location", "1315873"),                     // 网页位置标识
-            ("dm_img_str", dm_img_str.as_str()),             // WebGL信息
+            ("fnval", BANGUMI_PLAYURL_FNVAL),    // 带 8192 位才会返回「智能修复」
+            ("fourk", "1"),                      // 启用4K支持
+            ("voice_balance", "1"),              // 音频平衡
+            ("isGaiaAvoided", "true"),           // Gaia避免策略
+            ("web_location", "1315873"),         // 网页位置标识
+            ("dm_img_str", dm_img_str.as_str()), // WebGL信息
             ("dm_cover_img_str", dm_cover_img_str.as_str()), // GPU信息
-            ("dm_img_list", dm_img_list.as_str()),           // 弹幕交互数据
-            ("dm_img_inter", dm_img_inter.as_str()),         // 弹幕交互统计
+            ("dm_img_list", dm_img_list.as_str()), // 弹幕交互数据
+            ("dm_img_inter", dm_img_inter.as_str()), // 弹幕交互统计
         ];
 
         tracing::debug!("番剧API参数: {:?}", params);
@@ -1547,7 +1614,7 @@ impl<'a> Video<'a> {
 
         let request = self
             .client
-            .request(Method::GET, request_url)
+            .playurl_request(Method::GET, request_url)
             .await
             .query(&params)
             .headers(create_api_headers());
@@ -1644,24 +1711,152 @@ impl<'a> Video<'a> {
         Ok(PageAnalyzer::new(validated_res["result"].take()))
     }
 
+    /// 带质量回退的课程（pugv / cheese）页面分析器获取
+    pub async fn get_pugv_page_analyzer_with_fallback_in_range(
+        &self,
+        page: &PageInfo,
+        ep_id: &str,
+        max_qn: u32,
+        min_qn: u32,
+    ) -> Result<PageAnalyzer> {
+        let quality_levels = build_playurl_quality_fallback_levels(max_qn, min_qn);
+        let mut last_error: Option<anyhow::Error> = None;
+
+        for (attempt, qn) in quality_levels.iter().enumerate() {
+            let qn_str = qn.to_string();
+            tracing::debug!(
+                "尝试获取课程视频流 (尝试 {}/{}): qn={}",
+                attempt + 1,
+                quality_levels.len(),
+                qn_str
+            );
+            match self.get_pugv_page_analyzer_with_quality(page, ep_id, &qn_str).await {
+                Ok(analyzer) => {
+                    tracing::debug!("✓ 成功获取课程视频流: qn={}", qn_str);
+                    return Ok(analyzer);
+                }
+                Err(e) => {
+                    tracing::debug!("× 课程质量 qn={} 获取失败: {}", qn_str, e);
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow!("无法获取任何质量的课程视频流")))
+    }
+
+    /// 使用指定质量获取课程（pugv）页面分析器
+    ///
+    /// 课程内容和普通稿件/番剧不是同一套接口：
+    /// 必须调用 `pugv/player/web/playurl`，且响应结构与常规接口一致（`data.dash`）。
+    async fn get_pugv_page_analyzer_with_quality(
+        &self,
+        page: &PageInfo,
+        ep_id: &str,
+        qn: &str,
+    ) -> Result<PageAnalyzer> {
+        let cid_string = page.cid.to_string();
+
+        let fingerprint = HardwareFingerprint::default();
+        let hardware = fingerprint.get_hardware();
+        let dm_img_str = hardware.generate_dm_img_str();
+        let dm_cover_img_str = hardware.generate_dm_cover_img_str();
+        let dm_img_list = fingerprint.generate_dm_img_list(page.duration);
+        let dm_img_inter = fingerprint.generate_dm_img_inter();
+
+        let params = [
+            ("avid", self.aid.as_str()),
+            ("cid", cid_string.as_str()),
+            ("ep_id", ep_id),
+            ("qn", qn),
+            ("otype", "json"),
+            ("fnval", "4048"),
+            ("fourk", "1"),
+            ("voice_balance", "1"),
+            ("isGaiaAvoided", "true"),
+            ("web_location", "1315873"),
+            ("dm_img_str", dm_img_str.as_str()),
+            ("dm_cover_img_str", dm_cover_img_str.as_str()),
+            ("dm_img_list", dm_img_list.as_str()),
+            ("dm_img_inter", dm_img_inter.as_str()),
+        ];
+
+        let request_url = "https://api.bilibili.com/pugv/player/web/playurl";
+        tracing::debug!(
+            "发起课程playurl请求: {} - aid: {}, ep_id: {}, cid: {}, 质量: {}",
+            request_url,
+            self.aid,
+            ep_id,
+            page.cid,
+            qn
+        );
+
+        let request = self
+            .client
+            .playurl_request(Method::GET, request_url)
+            .await
+            .query(&params)
+            .headers(create_api_headers());
+
+        wait_for_scoped_playurl_rate_limit().await;
+        let res = request
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+
+        if let Some(code) = res["code"].as_i64() {
+            if code != 0 {
+                let message = res["message"].as_str().unwrap_or("未知错误").to_string();
+                return Err(crate::bilibili::BiliError::RequestFailed(code, message).into());
+            }
+        }
+
+        if res["data"]["dash"]["video"].as_array().is_none_or(|v| v.is_empty()) {
+            tracing::warn!(
+                "课程视频流为空，完整data字段: {}",
+                serde_json::to_string_pretty(&res["data"]).unwrap_or_else(|_| "无法序列化".to_string())
+            );
+            return Err(crate::bilibili::BiliError::VideoStreamEmpty(
+                "课程API返回的视频流为空（可能需要购买该课程）".to_string(),
+            )
+            .into());
+        }
+
+        let mut validated_res = res.validate()?;
+        Ok(PageAnalyzer::new(validated_res["data"].take()))
+    }
+
     pub async fn get_subtitles(&self, page: &PageInfo) -> Result<Vec<SubTitle>> {
+        // 播放页预览只关心轨列表，不关心「是否需要重试」。
         self.get_subtitles_with_options(page, &SubtitleDownloadOptions::default())
             .await
+            .map(|outcome| outcome.subtitles)
     }
 
     pub async fn get_subtitles_with_options(
         &self,
         page: &PageInfo,
         options: &SubtitleDownloadOptions,
-    ) -> Result<Vec<SubTitle>> {
+    ) -> Result<SubtitleFetchOutcome> {
+        // `/x/player/wbi/v2` 是 WBI 签名接口。扫描流程会在下载开始时初始化全局
+        // mixin_key，但字幕任务也可能被单独触发（重试、补下载），此时 `MIXIN_KEY`
+        // 为空会退化成无 `wts`/`w_rid` 的裸请求，被 B 站以 -403 风控挡回。
+        self.ensure_global_mixin_key().await?;
+
+        let cid_string = page.cid.to_string();
+        let mut query_params = vec![("cid", cid_string.as_str()), ("aid", self.aid.as_str())];
+        // 课程（pugv）等没有真实 BV 号的内容用 `av<aid>` 占位，
+        // 这类内容不能带 bvid 参数，否则接口直接返回错误
+        if is_bvid(&self.bvid) {
+            query_params.push(("bvid", self.bvid.as_str()));
+        }
         let res = self
             .client
             .request(Method::GET, "https://api.bilibili.com/x/player/wbi/v2")
             .await
-            .query(&encoded_query(
-                vec![("cid", &page.cid.to_string()), ("bvid", &self.bvid), ("aid", &self.aid)],
-                MIXIN_KEY.load().as_deref(),
-            ))
+            .query(&encoded_query(query_params, MIXIN_KEY.load().as_deref()))
             .send()
             .await?
             .error_for_status()?
@@ -1669,35 +1864,120 @@ impl<'a> Video<'a> {
             .await?
             .validate()?;
 
+        let login_required = subtitle_login_required(&res);
+
         // 检查字幕数据是否存在
         let subtitle_data = &res["data"]["subtitle"];
         if subtitle_data.is_null() {
             debug!("视频没有字幕数据");
-            return Ok(Vec::new());
+            return Ok(SubtitleFetchOutcome {
+                subtitles: Vec::new(),
+                // 整段 subtitle 缺失又声明需要登录时，同样属于可恢复的空结果。
+                pending_ai_subtitle: login_required && options.download_ai_subtitle,
+                incomplete_tracks: false,
+            });
         }
 
         // 接口返回的信息，包含了一系列的字幕，每个字幕包含了字幕的语言和 json 下载地址
-        let subtitles_info: SubTitlesInfo = serde_json::from_value(subtitle_data.clone())?;
-        let tasks = subtitles_info
-            .into_downloadable_subtitles(options)
+        let subtitles_info: SubTitlesInfo =
+            serde_json::from_value(subtitle_data.clone()).context("解析 B 站字幕列表失败")?;
+        let requested = subtitles_info.into_downloadable_subtitles(options);
+
+        // B 站未登录时会对部分视频返回 `need_login_subtitle: true` 且 `subtitles: []`。
+        // 旧实现把这个「可恢复的空结果」当成成功，状态位被永久写成 STATUS_OK，
+        // 之后 `should_run()[4]` 恒为 false，即使补上 Cookie 也不会再拉字幕。
+        // 这里不直接报错（否则会变成下载失败通知），而是把「AI 轨待补」标志交给
+        // 工作流做有限次重试，并给出可操作的提示。
+        let pending_ai_subtitle = pending_ai_subtitle_for_login(login_required, options, &requested);
+        if pending_ai_subtitle {
+            warn!(
+                "视频 {} 第 {} 页的 AI 字幕需要登录 B 站账号（need_login_subtitle=true）：请在配置中填入有效 Cookie，字幕子任务将在后续扫描有限次重试",
+                self.bvid, page.page
+            );
+        }
+        if requested.is_empty() {
+            // 真的没有字幕轨（或未开启 AI 字幕）：交给工作流按「完成」收尾，
+            // 不再连续重试刷日志；用户之后打开开关会由配置变更复位状态位。
+            debug!("视频 {} 第 {} 页没有可下载的字幕轨", self.bvid, page.page);
+            return Ok(SubtitleFetchOutcome {
+                subtitles: Vec::new(),
+                pending_ai_subtitle,
+                incomplete_tracks: false,
+            });
+        }
+
+        let total = requested.len();
+        let tasks = requested
             .into_iter()
             .map(|v| self.get_subtitle(v))
             .collect::<FuturesUnordered<_>>();
-        tasks.try_collect().await
+        // 逐条收集而不是 try_collect：一条轨 404/解析失败只丢这一条，其余轨照常落盘。
+        let outcomes: Vec<Result<SubTitle>> = tasks.collect().await;
+        let partial = keep_successful(outcomes).with_context(|| {
+            format!(
+                "视频 {} 第 {} 页的全部 {} 条字幕轨均下载失败",
+                self.bvid, page.page, total
+            )
+        })?;
+        if partial.is_partial() {
+            // 有轨失败不能静默当成功：把这一页按可重试收尾（由 `STATUS_MAX_RETRY` 兜上限），
+            // 否则那条轨会永久缺失，且不会再有任何一次扫描去补。
+            warn!(
+                "视频 {} 第 {} 页有 {} 条字幕轨下载失败，已拿到 {} 条（首个错误: {}），本页将在后续扫描重试",
+                self.bvid,
+                page.page,
+                partial.failed,
+                partial.values.len(),
+                partial.first_error_summary()
+            );
+        }
+        let subtitles = partial.values;
+        let incomplete_tracks = partial.failed > 0;
+        debug!(
+            "视频 {} 第 {} 页字幕轨下载完成：{}/{} 条可用",
+            self.bvid,
+            page.page,
+            subtitles.len(),
+            total
+        );
+        Ok(SubtitleFetchOutcome {
+            subtitles,
+            pending_ai_subtitle,
+            incomplete_tracks,
+        })
     }
 
     async fn get_subtitle(&self, info: SubTitleInfo) -> Result<SubTitle> {
+        // 协议相对地址与绝对地址都会出现，统一走 `normalized_url()`，
+        // 不能再硬编码 `format!("https:{}", url)`（绝对地址会变成 `https:https://...`）。
+        let url = info
+            .normalized_url()
+            .ok_or_else(|| anyhow!("字幕地址无效: lan={}, url={:?}", info.lan, info.subtitle_url))?;
+        // AI 字幕 CDN 在部分账号/地区下需要登录态。旧实现直接用 inner_client 且
+        // 显式传 None，绕过了 `BiliClient::request()` 的 Cookie 注入。
         let mut res = self
             .client
-            .client // 这里可以直接使用 inner_client，因为该请求不需要鉴权
-            .request(Method::GET, format!("https:{}", &info.subtitle_url).as_str(), None)
+            .request(Method::GET, &url)
+            .await
             .send()
             .await?
             .error_for_status()?
             .json::<serde_json::Value>()
-            .await?;
-        let body: SubTitleBody = serde_json::from_value(res["body"].take())?;
-        Ok(SubTitle { lan: info.lan, body })
+            .await
+            .with_context(|| format!("读取字幕 JSON 失败: {url}"))?;
+        let body_value = res
+            .get_mut("body")
+            .map(|value| value.take())
+            .filter(|value| value.is_array())
+            .ok_or_else(|| anyhow!("字幕 JSON 缺少 body 数组: {url}"))?;
+        let body: SubTitleBody =
+            serde_json::from_value(body_value).with_context(|| format!("解析字幕 body 失败: {url}"))?;
+        let is_ai = info.is_ai_sub();
+        Ok(SubTitle {
+            lan: info.lan,
+            body,
+            is_ai,
+        })
     }
 
     /// 处理风控验证流程
@@ -1735,8 +2015,10 @@ impl<'a> Video<'a> {
 
                 match verification_request {
                     VerificationRequest::StartNew(_captcha_info) => {
-                        tracing::info!("启动新验证流程，已在管理页 /captcha 提供验证界面");
-                        tracing::info!("请在浏览器中访问管理页面完成验证，超时时间: {}秒", risk_config.timeout);
+                        tracing::warn!(
+                            "启动 B 站风控人工验证，请在浏览器访问管理页 /captcha 完成极验（最长等待 {} 秒）",
+                            risk_config.timeout
+                        );
 
                         // 发送风控通知（异步执行，不阻塞验证流程）
                         tokio::spawn(async {
@@ -1745,13 +2027,10 @@ impl<'a> Video<'a> {
                             }
                         });
 
-                        // 等待用户完成验证
-                        let captcha_result = tokio::time::timeout(
-                            std::time::Duration::from_secs(risk_config.timeout),
-                            VERIFICATION_COORDINATOR.wait_for_captcha_result(),
-                        )
-                        .await
-                        .map_err(|_| anyhow::anyhow!("验证码验证等待超时"))??;
+                        // 等待用户完成验证（超时时间由 risk_config.timeout 控制，超时后协调器会唤醒所有等待者）
+                        let captcha_result = VERIFICATION_COORDINATOR
+                            .wait_for_captcha_result(std::time::Duration::from_secs(risk_config.timeout))
+                            .await?;
 
                         // 使用验证结果获取gaia_vtoken
                         tracing::info!("收到验证结果，正在获取gaia_vtoken");
@@ -1764,9 +2043,20 @@ impl<'a> Video<'a> {
                         Ok(gaia_vtoken)
                     }
                     VerificationRequest::WaitForExisting => {
-                        tracing::info!("检测到正在进行的验证，等待完成...");
-                        let gaia_vtoken = VERIFICATION_COORDINATOR.wait_for_completion().await?;
-                        Ok(gaia_vtoken)
+                        tracing::warn!(
+                            "检测到正在进行的风控验证，等待其完成（最长等待 {} 秒）",
+                            risk_config.timeout
+                        );
+                        match VERIFICATION_COORDINATOR
+                            .wait_for_completion(std::time::Duration::from_secs(risk_config.timeout))
+                            .await
+                        {
+                            Ok(gaia_vtoken) => Ok(gaia_vtoken),
+                            Err(e) => {
+                                tracing::warn!("等待风控验证完成失败：{}；本次任务失败，可重试", e);
+                                Err(e)
+                            }
+                        }
                     }
                     VerificationRequest::UseCache(gaia_vtoken) => {
                         tracing::info!("使用缓存的gaia_vtoken");
@@ -1815,9 +2105,20 @@ impl<'a> Video<'a> {
                         Ok(gaia_vtoken)
                     }
                     VerificationRequest::WaitForExisting => {
-                        tracing::info!("检测到正在进行的验证，等待完成...");
-                        let gaia_vtoken = VERIFICATION_COORDINATOR.wait_for_completion().await?;
-                        Ok(gaia_vtoken)
+                        tracing::warn!(
+                            "检测到正在进行的风控验证，等待其完成（最长等待 {} 秒）",
+                            risk_config.timeout
+                        );
+                        match VERIFICATION_COORDINATOR
+                            .wait_for_completion(std::time::Duration::from_secs(risk_config.timeout))
+                            .await
+                        {
+                            Ok(gaia_vtoken) => Ok(gaia_vtoken),
+                            Err(e) => {
+                                tracing::warn!("等待风控验证完成失败：{}；本次任务失败，可重试", e);
+                                Err(e)
+                            }
+                        }
                     }
                     VerificationRequest::UseCache(gaia_vtoken) => {
                         tracing::info!("使用缓存的gaia_vtoken");
@@ -1845,31 +2146,36 @@ pub fn bvid_to_aid(bvid: &str) -> u64 {
     (tmp & MASK_CODE) ^ XOR_CODE
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 判断字符串是否是合法形态的 bvid（长度 12 且以 BV 开头）
+pub fn is_bvid(value: &str) -> bool {
+    let v = value.trim();
+    v.len() == 12 && v.starts_with("BV") && v.chars().all(|c| c.is_ascii_alphanumeric())
+}
 
-    #[test]
-    fn test_bvid_to_aid() {
-        assert_eq!(bvid_to_aid("BV1Tr421n746"), 1401752220u64);
-        assert_eq!(bvid_to_aid("BV1sH4y1s7fe"), 1051892992u64);
-    }
+/// 判断字符串是否是合法形态的 `av<aid>` 占位 ID
+///
+/// 课程（pugv）等没有 bvid 的内容会用 `av<aid>` 存进 `video.bvid` 列。
+pub fn is_av_id(value: &str) -> bool {
+    let v = value.trim();
+    let Some(digits) = v.strip_prefix("av").or_else(|| v.strip_prefix("AV")) else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
 
-    #[test]
-    fn test_build_playurl_quality_fallback_levels_range() {
-        assert_eq!(build_playurl_quality_fallback_levels(16, 16), vec![16]);
-        assert_eq!(build_playurl_quality_fallback_levels(80, 16), vec![80, 64, 32, 16]);
-        assert_eq!(build_playurl_quality_fallback_levels(116, 80), vec![116, 112, 80]);
-        // 传入反向范围时应自动纠正
-        assert_eq!(build_playurl_quality_fallback_levels(16, 80), vec![80, 64, 32, 16]);
+/// 从 `bvid` 或 `av<aid>` 推导 aid（字符串形式）。
+///
+/// 课程（pugv）等特殊内容没有 bvid，我们把 aid 以 `av<aid>` 的形式存进 video.bvid 列，
+/// 这里统一处理，避免 `bvid_to_aid` 在非 BV 字符串上 panic。
+pub fn aid_from_bvid_or_av(value: &str) -> String {
+    let v = value.trim();
+    if is_bvid(v) {
+        return bvid_to_aid(v).to_string();
     }
-
-    #[test]
-    fn test_audio_only_low_qn_playurl_range_uses_single_low_quality_probe() {
-        assert_eq!(effective_playurl_qn_range(127, 16, true, true), (16, 16));
-        assert_eq!(effective_playurl_qn_range(127, 16, true, false), (127, 16));
-        assert_eq!(effective_playurl_qn_range(127, 16, false, true), (127, 16));
+    if is_av_id(v) {
+        return v[2..].to_string();
     }
+    "0".to_string()
 }
 
 pub(crate) fn effective_playurl_qn_range(
@@ -1882,5 +2188,154 @@ pub(crate) fn effective_playurl_qn_range(
         (16, 16)
     } else {
         (max_qn, min_qn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bilibili::analyzer::VideoQuality;
+
+    #[test]
+    fn test_bvid_to_aid() {
+        assert_eq!(bvid_to_aid("BV1Tr421n746"), 1401752220u64);
+        assert_eq!(bvid_to_aid("BV1sH4y1s7fe"), 1051892992u64);
+    }
+
+    /// B 站真实接口里 `need_login_subtitle` 可能是 bool 或 0/1；
+    /// 未登录时它常与空的 `subtitle.subtitles` 同时出现。
+    #[test]
+    fn subtitle_login_required_detects_all_response_shapes() {
+        assert!(super::subtitle_login_required(&serde_json::json!({
+            "data": { "need_login_subtitle": true, "subtitle": { "subtitles": [] } }
+        })));
+        assert!(super::subtitle_login_required(&serde_json::json!({
+            "data": { "need_login_subtitle": 1 }
+        })));
+        assert!(!super::subtitle_login_required(&serde_json::json!({
+            "data": { "need_login_subtitle": false }
+        })));
+        assert!(!super::subtitle_login_required(&serde_json::json!({
+            "data": { "need_login_subtitle": 0 }
+        })));
+        assert!(!super::subtitle_login_required(&serde_json::json!({
+            "data": { "subtitle": { "subtitles": [] } }
+        })));
+    }
+
+    /// 回归：旧实现只在「一条轨都没有」时才提示登录。B 站未登录时往往仍返回人工轨、
+    /// 只把 AI 轨藏起来，于是「部分视频有 AI 字幕、部分没有」被静默当成正常结果。
+    #[test]
+    fn pending_ai_subtitle_is_reported_when_login_hides_ai_tracks() {
+        use crate::bilibili::subtitle::{pending_ai_subtitle_for_login, SubTitleInfo, SubtitleDownloadOptions};
+
+        let track = |lan: &str| SubTitleInfo {
+            lan: lan.to_string(),
+            subtitle_url: "//aisubtitle.hdslb.com/a.json".to_string(),
+        };
+        let manual_only = vec![track("zh-CN")];
+        let with_ai = vec![track("zh-CN"), track("ai-zh")];
+        let options = SubtitleDownloadOptions::default();
+
+        assert!(pending_ai_subtitle_for_login(true, &options, &manual_only));
+        assert!(
+            !pending_ai_subtitle_for_login(true, &options, &with_ai),
+            "已拿到 AI 轨时结果完整"
+        );
+        assert!(
+            !pending_ai_subtitle_for_login(false, &options, &manual_only),
+            "接口未声明需要登录时不应判定为缺失"
+        );
+        assert!(
+            !pending_ai_subtitle_for_login(
+                true,
+                &SubtitleDownloadOptions {
+                    download_ai_subtitle: false,
+                    ..Default::default()
+                },
+                &manual_only
+            ),
+            "用户没开 AI 字幕时不算缺失"
+        );
+    }
+
+    #[test]
+    fn test_build_playurl_quality_fallback_levels_range() {
+        assert_eq!(build_playurl_quality_fallback_levels(16, 16), vec![16]);
+        assert_eq!(build_playurl_quality_fallback_levels(80, 16), vec![80, 64, 32, 16]);
+        assert_eq!(build_playurl_quality_fallback_levels(116, 80), vec![116, 112, 100, 80]);
+        // 传入反向范围时应自动纠正
+        assert_eq!(build_playurl_quality_fallback_levels(16, 80), vec![80, 64, 32, 16]);
+    }
+
+    #[test]
+    fn test_audio_only_low_qn_playurl_range_uses_single_low_quality_probe() {
+        assert_eq!(effective_playurl_qn_range(127, 16, true, true), (16, 16));
+        assert_eq!(effective_playurl_qn_range(127, 16, true, false), (127, 16));
+        assert_eq!(effective_playurl_qn_range(127, 16, false, true), (127, 16));
+    }
+
+    #[tokio::test]
+    async fn playurl_risk_cooldown_sets_and_blocks_until_deadline() {
+        *PLAYURL_RISK_COOLDOWN_UNTIL.lock().await = None;
+        activate_playurl_risk_cooldown().await;
+
+        let cooldown_until = PLAYURL_RISK_COOLDOWN_UNTIL
+            .lock()
+            .await
+            .expect("cooldown deadline should be set");
+        assert!(cooldown_until > Instant::now());
+
+        *PLAYURL_RISK_COOLDOWN_UNTIL.lock().await = None;
+        *PLAYURL_RISK_COOLDOWN_UNTIL.lock().await = Some(Instant::now() + Duration::from_millis(50));
+
+        let started = Instant::now();
+        wait_for_playurl_risk_cooldown().await;
+        assert!(started.elapsed() >= Duration::from_millis(40));
+
+        *PLAYURL_RISK_COOLDOWN_UNTIL.lock().await = None;
+    }
+
+    #[test]
+    fn playurl_quality_levels_include_ai_repair_and_stay_descending() {
+        assert_eq!(PLAYURL_QUALITY_LEVELS.len(), 11);
+        assert!(PLAYURL_QUALITY_LEVELS.contains(&100));
+        assert!(
+            PLAYURL_QUALITY_LEVELS.windows(2).all(|pair| pair[0] > pair[1]),
+            "画质回退列表必须严格递减：{PLAYURL_QUALITY_LEVELS:?}"
+        );
+    }
+
+    #[test]
+    fn playurl_quality_level_strings_follow_constant_order() {
+        assert_eq!(
+            playurl_quality_level_strings(),
+            vec!["127", "126", "125", "120", "116", "112", "100", "80", "64", "32", "16"]
+        );
+    }
+
+    #[test]
+    fn bangumi_playurl_fnval_requests_ai_repair() {
+        let fnval: u32 = BANGUMI_PLAYURL_FNVAL.parse().expect("番剧 fnval 必须是十进制数字");
+        assert_eq!(fnval & 8192, 8192, "番剧 fnval 必须带智能修复位 8192");
+        assert_eq!(fnval & 4048, 4048, "原有 dash 能力位不能丢");
+        assert_eq!(BANGUMI_PLAYURL_FNVAL, "12240");
+    }
+
+    #[test]
+    fn quality_fallback_range_covers_ai_repair_only_when_1080p_plus_is_allowed() {
+        // 100 夹在 1080P(80) 与 1080P+(112) 之间：上界到 1080P+ 时范围跨越 100，
+        // 上界只到 1080P 时 100 > 80 必然不在范围内。
+        assert!(build_playurl_quality_fallback_levels(127, 16).contains(&100));
+        assert!(build_playurl_quality_fallback_levels(112, 64).contains(&100));
+        assert!(!build_playurl_quality_fallback_levels(127, 112).contains(&100));
+        assert!(!build_playurl_quality_fallback_levels(80, 64).contains(&100));
+        assert_eq!(
+            build_playurl_quality_fallback_levels(
+                VideoQuality::Quality1080pPLUS as u32,
+                VideoQuality::Quality720p as u32
+            ),
+            vec![112, 100, 80, 64]
+        );
     }
 }

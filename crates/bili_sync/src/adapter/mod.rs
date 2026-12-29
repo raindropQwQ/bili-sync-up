@@ -1,6 +1,8 @@
 pub mod bangumi;
 mod collection;
 mod favorite;
+pub mod manga;
+pub mod pugv;
 mod submission;
 mod watch_later;
 
@@ -11,6 +13,8 @@ mod watch_later;
 // pub use watch_later::init_watch_later_source;
 
 pub use bangumi::BangumiSource;
+pub use manga::MangaSource;
+pub use pugv::PugvSource;
 
 use std::path::Path;
 use std::pin::Pin;
@@ -42,6 +46,8 @@ pub enum VideoSourceEnum {
     Submission,
     WatchLater,
     BangumiSource,
+    PugvSource,
+    MangaSource,
 }
 
 #[enum_dispatch(VideoSourceEnum)]
@@ -270,6 +276,15 @@ pub enum Args {
         media_id: Option<String>,
         ep_id: Option<String>,
     },
+    /// B 站课程（pugv / cheese）
+    Pugv {
+        season_id: Option<String>,
+        ep_id: Option<String>,
+    },
+    /// 哔哩哔哩漫画（manga.bilibili.com/detail/mc{media_id}）
+    Manga {
+        media_id: String,
+    },
 }
 
 pub async fn video_source_from<'a>(
@@ -294,6 +309,8 @@ pub async fn video_source_from<'a>(
             media_id,
             ep_id,
         } => bangumi_from(season_id, media_id, ep_id, path, bili_client, connection).await,
+        Args::Pugv { season_id, ep_id } => pugv_from(season_id, ep_id, path, bili_client, connection).await,
+        Args::Manga { media_id } => manga_from(media_id, path, bili_client, connection).await,
     }
 }
 
@@ -303,6 +320,8 @@ pub enum _ActiveModel {
     Submission(bili_sync_entity::submission::ActiveModel),
     WatchLater(bili_sync_entity::watch_later::ActiveModel),
     Bangumi(Box<bili_sync_entity::video_source::ActiveModel>),
+    Pugv(Box<bili_sync_entity::video_source::ActiveModel>),
+    Manga(Box<bili_sync_entity::video_source::ActiveModel>),
 }
 
 impl _ActiveModel {
@@ -323,146 +342,14 @@ impl _ActiveModel {
             _ActiveModel::Bangumi(model) => {
                 model.save(connection).await?;
             }
+            _ActiveModel::Pugv(model) => {
+                model.save(connection).await?;
+            }
+            _ActiveModel::Manga(model) => {
+                model.save(connection).await?;
+            }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bili_sync_entity::{
-        collection as collection_entity, favorite as favorite_entity, submission as submission_entity,
-    };
-    use bili_sync_migration::{Migrator, MigratorTrait};
-    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-    use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, SqlxSqliteConnector};
-    use std::fs;
-    use std::path::PathBuf;
-
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("bili-sync-adapter-{}-{}", prefix, uuid::Uuid::new_v4()));
-        dir
-    }
-
-    async fn create_test_db(prefix: &str) -> DatabaseConnection {
-        let dir = unique_temp_dir(prefix);
-        fs::create_dir_all(&dir).expect("应能创建临时数据库目录");
-        let db_path = dir.join("data.sqlite");
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("应能连接测试数据库");
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-
-        Migrator::up(&db, None).await.expect("应能完成测试数据库迁移");
-        db
-    }
-
-    fn fixed_time() -> String {
-        "2026-05-28 00:00:00".to_string()
-    }
-
-    async fn sync_collection(db: &DatabaseConnection, name: &str, path: &str) {
-        collection_entity::Entity::insert(collection_entity::ActiveModel {
-            s_id: Set(3362533),
-            m_id: Set(521722088),
-            r#type: Set(2),
-            name: Set(name.to_string()),
-            path: Set(path.to_string()),
-            created_at: Set(fixed_time()),
-            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
-            enabled: Set(true),
-            scan_deleted_videos: Set(false),
-            scan_deleted_videos_once: Set(false),
-            ..Default::default()
-        })
-        .on_conflict(collection::collection_sync_on_conflict())
-        .exec(db)
-        .await
-        .expect("合集同步应成功");
-    }
-
-    async fn sync_favorite(db: &DatabaseConnection, name: &str, path: &str) {
-        favorite_entity::Entity::insert(favorite_entity::ActiveModel {
-            f_id: Set(42),
-            name: Set(name.to_string()),
-            path: Set(path.to_string()),
-            created_at: Set(fixed_time()),
-            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
-            enabled: Set(true),
-            scan_deleted_videos: Set(false),
-            scan_deleted_videos_once: Set(false),
-            ..Default::default()
-        })
-        .on_conflict(favorite::favorite_sync_on_conflict())
-        .exec(db)
-        .await
-        .expect("收藏夹同步应成功");
-    }
-
-    async fn sync_submission(db: &DatabaseConnection, upper_name: &str, path: &str) {
-        submission_entity::Entity::insert(submission_entity::ActiveModel {
-            upper_id: Set(10086),
-            upper_name: Set(upper_name.to_string()),
-            path: Set(path.to_string()),
-            created_at: Set(fixed_time()),
-            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
-            enabled: Set(true),
-            scan_deleted_videos: Set(false),
-            scan_deleted_videos_once: Set(false),
-            ..Default::default()
-        })
-        .on_conflict(submission::submission_sync_on_conflict())
-        .exec(db)
-        .await
-        .expect("投稿源同步应成功");
-    }
-
-    #[tokio::test]
-    async fn config_sync_preserves_existing_custom_source_names() {
-        let db = create_test_db("preserve-custom-source-names").await;
-
-        sync_collection(&db, "自定义合集名", "/old/collection").await;
-        sync_collection(&db, "合集·【接口返回名】", "/new/collection").await;
-        let collection = collection_entity::Entity::find()
-            .filter(collection_entity::Column::SId.eq(3362533))
-            .one(&db)
-            .await
-            .expect("查询合集应成功")
-            .expect("合集应存在");
-        assert_eq!(collection.name, "自定义合集名");
-        assert_eq!(collection.path, "/new/collection");
-
-        sync_favorite(&db, "自定义收藏夹名", "/old/favorite").await;
-        sync_favorite(&db, "接口收藏夹名", "/new/favorite").await;
-        let favorite = favorite_entity::Entity::find()
-            .filter(favorite_entity::Column::FId.eq(42))
-            .one(&db)
-            .await
-            .expect("查询收藏夹应成功")
-            .expect("收藏夹应存在");
-        assert_eq!(favorite.name, "自定义收藏夹名");
-        assert_eq!(favorite.path, "/new/favorite");
-
-        sync_submission(&db, "自定义UP名", "/old/submission").await;
-        sync_submission(&db, "接口UP名", "/new/submission").await;
-        let submission = submission_entity::Entity::find()
-            .filter(submission_entity::Column::UpperId.eq(10086))
-            .one(&db)
-            .await
-            .expect("查询投稿源应成功")
-            .expect("投稿源应存在");
-        assert_eq!(submission.upper_name, "自定义UP名");
-        assert_eq!(submission.path, "/new/submission");
     }
 }
 
@@ -610,4 +497,366 @@ pub async fn bangumi_from<'a>(
     };
 
     Ok((VideoSourceEnum::BangumiSource(bangumi_source), video_stream))
+}
+
+/// 构造课程（pugv）视频源。
+pub async fn pugv_from<'a>(
+    season_id: &Option<String>,
+    ep_id: &Option<String>,
+    path: &'a Path,
+    bili_client: &'a BiliClient,
+    connection: &DatabaseConnection,
+) -> Result<(
+    VideoSourceEnum,
+    Pin<Box<dyn Stream<Item = Result<VideoInfo>> + 'a + Send>>,
+)> {
+    let mut query =
+        bili_sync_entity::video_source::Entity::find().filter(bili_sync_entity::video_source::Column::Type.eq(2));
+
+    if let Some(season_id_value) = season_id {
+        query = query.filter(bili_sync_entity::video_source::Column::SeasonId.eq(season_id_value));
+    }
+    if let Some(ep_id_value) = ep_id {
+        query = query.filter(bili_sync_entity::video_source::Column::EpId.eq(ep_id_value));
+    }
+
+    let model = query.one(connection).await?;
+
+    let pugv_source = if let Some(model) = model {
+        PugvSource {
+            id: model.id,
+            name: model.name,
+            latest_row_at: model.latest_row_at,
+            season_id: model.season_id,
+            ep_id: model.ep_id,
+            path: path.to_path_buf(),
+            scan_deleted_videos: model.scan_deleted_videos,
+            scan_deleted_videos_once: model.scan_deleted_videos_once,
+            keyword_filters: model.keyword_filters,
+            keyword_filter_mode: model.keyword_filter_mode,
+            blacklist_keywords: model.blacklist_keywords,
+            whitelist_keywords: model.whitelist_keywords,
+            keyword_case_sensitive: model.keyword_case_sensitive,
+            min_duration_seconds: model.min_duration_seconds,
+            max_duration_seconds: model.max_duration_seconds,
+            published_after: model.published_after,
+            published_before: model.published_before,
+            filter_option: model.filter_option,
+            audio_only: model.audio_only,
+            audio_only_m4a_only: model.audio_only_m4a_only,
+            flat_folder: model.flat_folder,
+            split_chapters_after_download: model.split_chapters_after_download,
+            download_charge_videos: model.download_charge_videos,
+            download_danmaku: model.download_danmaku,
+            download_subtitle: model.download_subtitle,
+            download_ai_subtitle: model.download_ai_subtitle,
+            ai_subtitle_language: model.ai_subtitle_language,
+            ai_rename: model.ai_rename,
+            ai_rename_video_prompt: model.ai_rename_video_prompt,
+            ai_rename_audio_prompt: model.ai_rename_audio_prompt,
+            ai_rename_enable_multi_page: model.ai_rename_enable_multi_page,
+            ai_rename_enable_collection: model.ai_rename_enable_collection,
+            ai_rename_enable_bangumi: model.ai_rename_enable_bangumi,
+            ai_rename_rename_parent_dir: model.ai_rename_rename_parent_dir,
+        }
+    } else {
+        let id_desc = match (season_id, ep_id) {
+            (Some(s), _) => format!("season_id: {}", s),
+            (_, Some(e)) => format!("ep_id: {}", e),
+            _ => "未提供ID".to_string(),
+        };
+        warn!("数据库中未找到课程 {} 的记录，使用临时ID", id_desc);
+        PugvSource {
+            id: 0,
+            name: format!("课程 {}", id_desc),
+            latest_row_at: "1970-01-01 00:00:00".to_string(),
+            season_id: season_id.clone(),
+            ep_id: ep_id.clone(),
+            path: path.to_path_buf(),
+            scan_deleted_videos: false,
+            scan_deleted_videos_once: false,
+            keyword_filters: None,
+            keyword_filter_mode: None,
+            blacklist_keywords: None,
+            whitelist_keywords: None,
+            keyword_case_sensitive: true,
+            min_duration_seconds: None,
+            max_duration_seconds: None,
+            published_after: None,
+            published_before: None,
+            filter_option: None,
+            audio_only: false,
+            audio_only_m4a_only: false,
+            flat_folder: false,
+            split_chapters_after_download: false,
+            download_charge_videos: true,
+            download_danmaku: true,
+            download_subtitle: true,
+            download_ai_subtitle: true,
+            ai_subtitle_language: "zh-CN".to_string(),
+            ai_rename: false,
+            ai_rename_video_prompt: String::new(),
+            ai_rename_audio_prompt: String::new(),
+            ai_rename_enable_multi_page: false,
+            ai_rename_enable_collection: false,
+            ai_rename_enable_bangumi: false,
+            ai_rename_rename_parent_dir: false,
+        }
+    };
+
+    let video_stream = pugv_source.video_stream_from(bili_client, path, connection).await?;
+
+    let video_stream = unsafe {
+        std::mem::transmute::<
+            Pin<Box<dyn Stream<Item = Result<VideoInfo>> + Send>>,
+            Pin<Box<dyn Stream<Item = Result<VideoInfo>> + 'a + Send>>,
+        >(video_stream)
+    };
+
+    Ok((VideoSourceEnum::PugvSource(pugv_source), video_stream))
+}
+
+/// 构造漫画视频源。
+///
+/// 漫画以 `comic_id`（B 漫 `mc<id>` 里的数字）唯一标识，存在 `video_source.media_id`。
+pub async fn manga_from<'a>(
+    media_id: &str,
+    path: &'a Path,
+    bili_client: &'a BiliClient,
+    connection: &DatabaseConnection,
+) -> Result<(
+    VideoSourceEnum,
+    Pin<Box<dyn Stream<Item = Result<VideoInfo>> + 'a + Send>>,
+)> {
+    let model = bili_sync_entity::video_source::Entity::find()
+        .filter(bili_sync_entity::video_source::Column::Type.eq(3))
+        .filter(bili_sync_entity::video_source::Column::MediaId.eq(media_id))
+        .one(connection)
+        .await?;
+
+    let manga_source = if let Some(model) = model {
+        MangaSource {
+            id: model.id,
+            name: model.name,
+            latest_row_at: model.latest_row_at,
+            media_id: model.media_id,
+            path: path.to_path_buf(),
+            scan_deleted_videos: model.scan_deleted_videos,
+            scan_deleted_videos_once: model.scan_deleted_videos_once,
+            keyword_filters: model.keyword_filters,
+            keyword_filter_mode: model.keyword_filter_mode,
+            blacklist_keywords: model.blacklist_keywords,
+            whitelist_keywords: model.whitelist_keywords,
+            keyword_case_sensitive: model.keyword_case_sensitive,
+            min_duration_seconds: model.min_duration_seconds,
+            max_duration_seconds: model.max_duration_seconds,
+            published_after: model.published_after,
+            published_before: model.published_before,
+            filter_option: model.filter_option,
+            audio_only: model.audio_only,
+            audio_only_m4a_only: model.audio_only_m4a_only,
+            flat_folder: model.flat_folder,
+            split_chapters_after_download: model.split_chapters_after_download,
+            download_charge_videos: model.download_charge_videos,
+            download_danmaku: model.download_danmaku,
+            download_subtitle: model.download_subtitle,
+            download_ai_subtitle: model.download_ai_subtitle,
+            ai_subtitle_language: model.ai_subtitle_language,
+            ai_rename: model.ai_rename,
+            ai_rename_video_prompt: model.ai_rename_video_prompt,
+            ai_rename_audio_prompt: model.ai_rename_audio_prompt,
+            ai_rename_enable_multi_page: model.ai_rename_enable_multi_page,
+            ai_rename_enable_collection: model.ai_rename_enable_collection,
+            ai_rename_enable_bangumi: model.ai_rename_enable_bangumi,
+            ai_rename_rename_parent_dir: model.ai_rename_rename_parent_dir,
+        }
+    } else {
+        warn!("数据库中未找到漫画 mc{} 的记录，使用临时ID", media_id);
+        MangaSource {
+            id: 0,
+            name: format!("漫画 mc{}", media_id),
+            latest_row_at: "1970-01-01 00:00:00".to_string(),
+            media_id: Some(media_id.to_string()),
+            path: path.to_path_buf(),
+            scan_deleted_videos: false,
+            scan_deleted_videos_once: false,
+            keyword_filters: None,
+            keyword_filter_mode: None,
+            blacklist_keywords: None,
+            whitelist_keywords: None,
+            keyword_case_sensitive: true,
+            min_duration_seconds: None,
+            max_duration_seconds: None,
+            published_after: None,
+            published_before: None,
+            filter_option: None,
+            audio_only: false,
+            audio_only_m4a_only: false,
+            flat_folder: false,
+            split_chapters_after_download: false,
+            download_charge_videos: true,
+            download_danmaku: false,
+            download_subtitle: false,
+            download_ai_subtitle: false,
+            ai_subtitle_language: "zh-CN".to_string(),
+            ai_rename: false,
+            ai_rename_video_prompt: String::new(),
+            ai_rename_audio_prompt: String::new(),
+            ai_rename_enable_multi_page: false,
+            ai_rename_enable_collection: false,
+            ai_rename_enable_bangumi: false,
+            ai_rename_rename_parent_dir: false,
+        }
+    };
+
+    let video_stream = manga_source.video_stream_from(bili_client, path, connection).await?;
+
+    let video_stream = unsafe {
+        std::mem::transmute::<
+            Pin<Box<dyn Stream<Item = Result<VideoInfo>> + Send>>,
+            Pin<Box<dyn Stream<Item = Result<VideoInfo>> + 'a + Send>>,
+        >(video_stream)
+    };
+
+    Ok((VideoSourceEnum::MangaSource(manga_source), video_stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bili_sync_entity::{
+        collection as collection_entity, favorite as favorite_entity, submission as submission_entity,
+    };
+    use bili_sync_migration::{Migrator, MigratorTrait};
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+    use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, SqlxSqliteConnector};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("bili-sync-adapter-{}-{}", prefix, uuid::Uuid::new_v4()));
+        dir
+    }
+
+    async fn create_test_db(prefix: &str) -> DatabaseConnection {
+        let dir = unique_temp_dir(prefix);
+        fs::create_dir_all(&dir).expect("应能创建临时数据库目录");
+        let db_path = dir.join("data.sqlite");
+
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("应能连接测试数据库");
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
+        Migrator::up(&db, None).await.expect("应能完成测试数据库迁移");
+        db
+    }
+
+    fn fixed_time() -> String {
+        "2026-05-28 00:00:00".to_string()
+    }
+
+    async fn sync_collection(db: &DatabaseConnection, name: &str, path: &str) {
+        collection_entity::Entity::insert(collection_entity::ActiveModel {
+            s_id: Set(3362533),
+            m_id: Set(521722088),
+            r#type: Set(2),
+            name: Set(name.to_string()),
+            path: Set(path.to_string()),
+            created_at: Set(fixed_time()),
+            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            ..Default::default()
+        })
+        .on_conflict(collection::collection_sync_on_conflict())
+        .exec(db)
+        .await
+        .expect("合集同步应成功");
+    }
+
+    async fn sync_favorite(db: &DatabaseConnection, name: &str, path: &str) {
+        favorite_entity::Entity::insert(favorite_entity::ActiveModel {
+            f_id: Set(42),
+            name: Set(name.to_string()),
+            path: Set(path.to_string()),
+            created_at: Set(fixed_time()),
+            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            ..Default::default()
+        })
+        .on_conflict(favorite::favorite_sync_on_conflict())
+        .exec(db)
+        .await
+        .expect("收藏夹同步应成功");
+    }
+
+    async fn sync_submission(db: &DatabaseConnection, upper_name: &str, path: &str) {
+        submission_entity::Entity::insert(submission_entity::ActiveModel {
+            upper_id: Set(10086),
+            upper_name: Set(upper_name.to_string()),
+            path: Set(path.to_string()),
+            created_at: Set(fixed_time()),
+            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            ..Default::default()
+        })
+        .on_conflict(submission::submission_sync_on_conflict())
+        .exec(db)
+        .await
+        .expect("投稿源同步应成功");
+    }
+
+    #[tokio::test]
+    async fn config_sync_preserves_existing_custom_source_names() {
+        let db = create_test_db("preserve-custom-source-names").await;
+
+        sync_collection(&db, "自定义合集名", "/old/collection").await;
+        sync_collection(&db, "合集·【接口返回名】", "/new/collection").await;
+        let collection = collection_entity::Entity::find()
+            .filter(collection_entity::Column::SId.eq(3362533))
+            .one(&db)
+            .await
+            .expect("查询合集应成功")
+            .expect("合集应存在");
+        assert_eq!(collection.name, "自定义合集名");
+        assert_eq!(collection.path, "/new/collection");
+
+        sync_favorite(&db, "自定义收藏夹名", "/old/favorite").await;
+        sync_favorite(&db, "接口收藏夹名", "/new/favorite").await;
+        let favorite = favorite_entity::Entity::find()
+            .filter(favorite_entity::Column::FId.eq(42))
+            .one(&db)
+            .await
+            .expect("查询收藏夹应成功")
+            .expect("收藏夹应存在");
+        assert_eq!(favorite.name, "自定义收藏夹名");
+        assert_eq!(favorite.path, "/new/favorite");
+
+        // 投稿源与合集/收藏夹不同：它的名字要跟随 B 站接口返回的 UP 名，
+        // 否则库里的名字永远停在旧名，扫描时无法发现 UP 主改名（目录/路径自愈依赖它）。
+        sync_submission(&db, "自定义UP名", "/old/submission").await;
+        sync_submission(&db, "接口UP名", "/new/submission").await;
+        let submission = submission_entity::Entity::find()
+            .filter(submission_entity::Column::UpperId.eq(10086))
+            .one(&db)
+            .await
+            .expect("查询投稿源应成功")
+            .expect("投稿源应存在");
+        assert_eq!(submission.upper_name, "接口UP名");
+        assert_eq!(submission.path, "/new/submission");
+    }
 }

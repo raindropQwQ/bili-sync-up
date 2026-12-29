@@ -8,8 +8,8 @@
 docker run -d \
   --name bili-sync \
   -p 12345:12345 \
-  -v /path/to/data:/app/data \
-  -v /path/to/videos:/app/videos \
+  -v /path/to/data:/app/.config/bili-sync \
+  -v /path/to/videos:/Downloads \
   qq1582185982/bili-sync:latest
 ```
 
@@ -45,6 +45,9 @@ cargo build --release
 
 > 💡 获取方法：登录 B站后，F12 打开开发者工具，在 Application > Cookies 中查找
 
+YouTube 登录状态在 **设置 → YouTube 登录状态** 中通过电脑端登录助手或
+Netscape `cookies.txt` 导入。Docker 不需要内嵌浏览器或额外登录端口。
+
 ### 3. 添加视频源
 
 点击"添加视频源"，选择类型：
@@ -63,9 +66,9 @@ cargo build --release
 ## 常用配置
 
 ### 基础设置
-- **扫描间隔**：默认 10 分钟
-- **下载线程数**：默认 16
-- **视频质量**：默认最高画质
+- **扫描间隔**：默认 1200 秒（20 分钟）
+- **下载线程数**：默认 4；YouTube 另用「YouTube 单文件连接数」（默认 16，范围 1~32），两者互不影响
+- **视频质量**：默认最高画质（上限 8K，实际受账号权限限制）
 
 ### 过滤规则
 - **时间过滤**：只下载指定时间后的视频

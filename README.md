@@ -9,12 +9,13 @@
 
 专为 NAS 用户打造的哔哩哔哩同步工具，基于 Rust & Tokio 构建。
 
-📚 [在线文档](https://NeeYoonc.github.io/bili-sync-up/) | 🚀 [快速开始](#快速开始) | 📝 [更新日志](./docs/changelog.md) | 💬 [QQ群交流](https://qm.qq.com/q/144RN3oaLM)
+📚 [在线文档](https://NeeYoonc.github.io/bili-sync-up/) | 🚀 [快速开始](#快速开始) | 📝 [更新日志](./docs/changelog.md) | 💬 [QQ群交流](https://qm.qq.com/q/144RN3oaLM) | 📦 [群晖套件源](https://ssp.dnof.net/)
 
 ## ✨ 核心特性
 
 ### 🚀可直接原项目迁移运行
-- **迁移后只需调整个别功能设置**
+- 把原版 bili-sync 的 `data.sqlite` 放进配置目录直接启动，或在设置页「数据库管理」导入原版备份并恢复，重启后会自动补齐新表、迁移旧配置；已下载完成的视频保持完成状态，不会重新下载
+- **迁移后只需调整个别功能设置**；原版的「下载规则」功能在本项目中已移除，迁移后不再生效
 
 ### 🎯 智能化功能
 - **充电视频智能识别** - 自动检测并处理充电专享视频，无需人工干预
@@ -36,22 +37,48 @@
 
 ## 🚀 快速开始
 
+### 群晖 NAS 套件安装（推荐）
+
+**方式一：添加套件源（可在套件中心直接安装 / 升级）**
+
+1. DSM → **套件中心** → **设置** → **套件来源** → **新增**
+2. 名称随意（如 `dnof`），位置填：`https://ssp.dnof.net/`
+3. 保存后回到「套件中心 → **社群**」，找到 **Bili Sync Up** → 安装
+
+**方式二：手动安装 `.spk`**
+
+1. 到 [Releases](https://github.com/NeeYoonc/bili-sync-up/releases/latest) 下载对应架构：
+   - x86_64 机型：`bili-sync-up_x86_64-<版本>.spk`
+   - ARM 机型：`bili-sync-up_armv8-<版本>.spk`
+2. 套件中心 → **手动安装** → 选择下载的 `.spk`
+
+> **依赖 FFmpeg**：本套件不内置 ffmpeg，安装前请先在套件中心装好 **FFmpeg** 套件（`FFmpeg 4/5/6/7/8` 任一，推荐 7）；装好后套件会自动探测并写入 `ffmpeg_path`。
+
+安装向导可设置 **Web 访问端口**（默认 12345）、**访问 Token**、是否放行防火墙。
+装完点套件中心「打开」，或访问 `http://<NAS-IP>:<端口>`（填了 Token 会先要求输入）。
+
+> 套件以专用用户 `bili-sync-up` 运行（DSM 7 套件规范）。下载目录建议用安装时自动创建的共享文件夹 `bili-sync-up`；
+> 若要指向其它共享文件夹，需在「控制面板 → 共享文件夹 → 权限」中给 `bili-sync-up` 用户读写权限。
+
 ### 使用 Docker（推荐）
 
 ```bash
 docker run -d \
   --name bili-sync \
   -p 12345:12345 \
-  -v ./data:/data \
+  -v ./config:/app/.config/bili-sync \
+  -v ./Downloads:/Downloads \
   qq1582185982/bili-sync:latest
 ```
+
+> 镜像同时发布在 Docker Hub（`qq1582185982/bili-sync`）和 CNB（`docker.cnb.cool/sviplk.com/docker/bili-sync`）两个仓库：首选 Docker Hub，国内网络拉不动时把上面的镜像名换成 CNB 地址即可（tag 相同）。
 
 ### docker-compose
 ```yaml
 services:
 
   bili-sync:
-    image: docker.cnb.cool/sviplk.com/docker/bili-sync:latest
+    image: qq1582185982/bili-sync:latest   # 国内网络拉不动 Docker Hub 时，换成 docker.cnb.cool/sviplk.com/docker/bili-sync:latest
     # build:
     #   context: .
     #   dockerfile: Dockerfile
@@ -69,8 +96,8 @@ services:
     ports:
       - 12345:12345
     volumes:
-      - /volume1/Cloudreve/OD/20/config:/app/.config/bili-sync
-      - /volume1/Cloudreve/OD/20:/Downloads #下载目录 在前端直接/Downloads就是下载到/volume1/Cloudreve/OD/20
+      - ./config:/app/.config/bili-sync
+      - ./Downloads:/Downloads # 下载目录：程序默认下载到容器内 /Downloads，这里映射到宿主机 ./Downloads
 
     environment:
       - TZ=Asia/Shanghai

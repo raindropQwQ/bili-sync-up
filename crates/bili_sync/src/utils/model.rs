@@ -5,7 +5,7 @@ use once_cell::sync::Lazy;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{OnConflict, SimpleExpr};
 use sea_orm::DatabaseTransaction;
-use sea_orm::{QuerySelect, Set, Unchanged};
+use sea_orm::{QueryOrder, QuerySelect, Set, Unchanged};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use tracing::{debug, info, warn};
 
 use crate::adapter::{VideoSource, VideoSourceEnum};
-use crate::bilibili::{PageInfo, VideoInfo};
+use crate::bilibili::{BiliClient, PageInfo, Video, VideoInfo};
 use crate::utils::live_updates::notify_videos_changed;
 use crate::utils::status::STATUS_COMPLETED;
 
@@ -28,6 +28,8 @@ fn extract_bvid(video_info: &VideoInfo) -> String {
         VideoInfo::WatchLater { bvid, .. } => bvid.clone(),
         VideoInfo::Collection { bvid, .. } => bvid.clone(),
         VideoInfo::Bangumi { bvid, .. } => bvid.clone(),
+        VideoInfo::Pugv { bvid, .. } => bvid.clone(),
+        VideoInfo::Manga { bvid, .. } => bvid.clone(),
     }
 }
 
@@ -41,6 +43,26 @@ fn extract_title(video_info: &VideoInfo) -> String {
         VideoInfo::WatchLater { title, .. } => title.clone(),
         VideoInfo::Collection { title, .. } => title.clone(),
         VideoInfo::Bangumi { title, .. } => title.clone(),
+        VideoInfo::Pugv {
+            title,
+            show_title,
+            share_copy,
+            ..
+        } => share_copy
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| show_title.clone())
+            .unwrap_or_else(|| title.clone()),
+        VideoInfo::Manga {
+            title,
+            show_title,
+            share_copy,
+            ..
+        } => share_copy
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| show_title.clone())
+            .unwrap_or_else(|| title.clone()),
     }
 }
 
@@ -54,6 +76,8 @@ fn extract_pubtime(video_info: &VideoInfo) -> DateTime<Utc> {
         VideoInfo::WatchLater { pubtime, .. } => *pubtime,
         VideoInfo::Collection { pubtime, .. } => *pubtime,
         VideoInfo::Bangumi { pubtime, .. } => *pubtime,
+        VideoInfo::Pugv { pubtime, .. } => *pubtime,
+        VideoInfo::Manga { pubtime, .. } => *pubtime,
     }
 }
 
@@ -77,6 +101,9 @@ fn extract_duration_seconds(video_info: &VideoInfo) -> Option<i32> {
             })
         }),
         VideoInfo::Bangumi { duration, .. } => *duration,
+        VideoInfo::Pugv { duration, .. } => *duration,
+        // 漫画没有时长概念
+        VideoInfo::Manga { .. } => None,
     }
 }
 
@@ -150,9 +177,17 @@ pub async fn filter_unfilled_videos(
         .filter(
             video::Column::Valid
                 .eq(true)
-                .and(video::Column::DownloadStatus.eq(0))
                 .and(video::Column::Category.is_in([1, 2]))
-                .and(video::Column::SinglePage.is_null())
+                .and(
+                    video::Column::SinglePage
+                        .is_null()
+                        .or(video::Column::MetadataRefreshPending.eq(true)),
+                )
+                .and(
+                    video::Column::DownloadStatus
+                        .eq(0)
+                        .or(video::Column::MetadataRefreshPending.eq(true)),
+                )
                 .and(video::Column::Deleted.eq(0))
                 .and(video::Column::AutoDownload.eq(true))  // 只处理设置为自动下载的视频
                 .and(additional_expr),
@@ -978,6 +1013,301 @@ pub async fn create_videos(
     Ok(())
 }
 
+/// 从收藏夹扫描得到的 VideoInfo 中收集 bvid -> B站 当前分P数 的映射。
+///
+/// 仅统计类型为普通视频（type=2）且 B站 返回了有效分P数的条目；
+/// 合集（type=21）条目已在收藏夹流中展开为每一集，不在此处理。
+pub fn collect_favorite_page_counts(videos_info: &[VideoInfo]) -> HashMap<String, i32> {
+    let mut map = HashMap::new();
+    for info in videos_info {
+        if let VideoInfo::Favorite { bvid, page, .. } = info {
+            if *page > 0 && !bvid.is_empty() {
+                map.insert(bvid.clone(), *page);
+            }
+        }
+    }
+    map
+}
+
+/// 收藏夹源：对比 B站 收藏夹接口返回的当前分P数与本地已存在视频的分P数，
+/// 若发现 UP主 新增了分P（例如合集类视频持续更新分P），重置该视频的
+/// single_page/download_status，使其重新进入“详情填充”阶段拉取最新分P列表，
+/// 从而新增并下载这些分P。
+pub async fn check_favorite_videos_for_new_parts(
+    api_page_map: HashMap<String, i32>,
+    video_source: &VideoSourceEnum,
+    connection: &DatabaseConnection,
+) -> Result<()> {
+    let VideoSourceEnum::Favorite(favorite_source) = video_source else {
+        return Ok(());
+    };
+    if api_page_map.is_empty() {
+        return Ok(());
+    }
+
+    let bvids: Vec<String> = api_page_map.keys().cloned().collect();
+    let existing = video::Entity::find()
+        .filter(video::Column::Bvid.is_in(bvids))
+        .filter(video_source.filter_expr())
+        .find_with_related(page::Entity)
+        .all(connection)
+        .await
+        .context("查询收藏夹视频分P数失败")?;
+
+    let mut updated = 0usize;
+    for (video_model, pages) in existing {
+        if video_model.deleted != 0 || !video_model.valid {
+            continue;
+        }
+        let Some(&api_page) = api_page_map.get(&video_model.bvid) else {
+            continue;
+        };
+        let local_page_count = pages.len() as i32;
+        // 新入库尚未填充详情的视频（本地 0 分P）不需要重置，详情填充会自动处理
+        if local_page_count == 0 {
+            continue;
+        }
+        if reset_video_if_parts_increased(
+            &video_model,
+            local_page_count,
+            api_page,
+            &favorite_source.name,
+            connection,
+        )
+        .await?
+        {
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        notify_videos_changed();
+    }
+    Ok(())
+}
+
+/// 对比当前分P数与本地已入库分P数，发现变多则重置视频的
+/// single_page/download_status，使其重新进入详情填充阶段拉取最新分P并下载。
+/// 返回是否执行了重置。
+async fn reset_video_if_parts_increased(
+    video_model: &video::Model,
+    local_page_count: i32,
+    current_page_count: i32,
+    source_name: &str,
+    connection: &DatabaseConnection,
+) -> Result<bool> {
+    if current_page_count <= local_page_count {
+        return Ok(false);
+    }
+    info!(
+        "「{}」视频 {} ({}) 检测到新增分P（本地 {} -> B站 {}），重新拉取详情并下载新分P",
+        source_name, video_model.name, video_model.bvid, local_page_count, current_page_count
+    );
+    let update = video::ActiveModel {
+        id: Unchanged(video_model.id),
+        single_page: Set(None),
+        download_status: Set(0),
+        valid: Set(true),
+        ..Default::default()
+    };
+    update.save(connection).await?;
+    Ok(true)
+}
+
+/// 收藏夹源：每轮限量巡检已入库的多P视频是否新增了分P。
+///
+/// 增量扫描只会看到「新收藏」的条目，而多P视频新增分P不会改变收藏时间
+/// （fav_time），旧收藏里持续更新的合集类视频永远进不了增量窗口。
+/// 这里直接查库找出该收藏夹下已填充详情的多P视频，每轮轮转抽查一部分
+/// （默认每轮 10 个），用 view 接口对比当前分P数与本地记录，发现新增就
+/// 重置视频以重新拉取详情并下载新分P。返回本轮重置的视频数量。
+pub async fn check_favorite_multipage_videos_for_new_parts(
+    bili_client: &BiliClient,
+    video_source: &VideoSourceEnum,
+    connection: &DatabaseConnection,
+) -> Result<usize> {
+    let VideoSourceEnum::Favorite(favorite_source) = video_source else {
+        return Ok(0);
+    };
+
+    // 每轮最多巡检的多P视频数量，控制对 B站 的请求量
+    const BATCH: usize = 10;
+
+    let mut videos = video::Entity::find()
+        .filter(video_source.filter_expr())
+        .filter(video::Column::SinglePage.eq(false))
+        .filter(video::Column::Valid.eq(true))
+        .filter(video::Column::Deleted.eq(0))
+        .filter(video::Column::AutoDownload.eq(true))
+        .order_by_asc(video::Column::Id)
+        .all(connection)
+        .await
+        .context("查询收藏夹多P视频失败")?;
+
+    if videos.is_empty() {
+        return Ok(0);
+    }
+
+    // 每个收藏夹源各自记录上次巡检位置，每轮从不同位置取一批，循环覆盖全部多P视频
+    let offset = {
+        let mut offsets = FAVORITE_MULTIPAGE_CHECK_OFFSETS.lock().await;
+        let entry = offsets.entry(favorite_source.id).or_insert(0);
+        let current = *entry;
+        *entry = (current + BATCH) % videos.len();
+        current
+    };
+    videos.rotate_left(offset);
+
+    let mut updated = 0usize;
+    for video_model in videos.into_iter().take(BATCH) {
+        let local_page_count = page::Entity::find()
+            .filter(page::Column::VideoId.eq(video_model.id))
+            .count(connection)
+            .await
+            .context("查询视频分P数失败")? as i32;
+
+        let current_page_count = match Video::new(bili_client, video_model.bvid.clone()).get_view_info().await {
+            Ok(VideoInfo::Detail { pages, .. }) => pages.len() as i32,
+            // 特殊状态视频（数据异常/已失效）会解析为其他变体，跳过即可
+            Ok(_) => continue,
+            Err(err) => {
+                debug!(
+                    "收藏夹「{}」多P视频 {} 分P巡检失败（跳过）: {:#}",
+                    favorite_source.name, video_model.bvid, err
+                );
+                continue;
+            }
+        };
+
+        if reset_video_if_parts_increased(
+            &video_model,
+            local_page_count,
+            current_page_count,
+            &favorite_source.name,
+            connection,
+        )
+        .await?
+        {
+            updated += 1;
+        }
+    }
+
+    if updated > 0 {
+        notify_videos_changed();
+    }
+    Ok(updated)
+}
+
+/// 投稿源：每轮限量巡检已入库视频是否新增了分P。
+///
+/// 投稿扫描的增量窗口按「视频发布时间」截断，而分P是发布之后才陆续补上的
+/// （视频发布时间不会变），因此已入库视频新增分P既进不了增量窗口，全量扫描
+/// 也会因为 bvid 已存在而直接跳过——结果就是本地永远停在第一次解析到的分P数
+/// （典型表现：站内 7 个分P，本地只有 1 个）。
+/// 这里直接查库，每轮轮转抽查一部分已填充详情的视频，用 view 接口对比当前
+/// 分P数与本地记录，发现变多就重置视频以重新拉取详情并下载新分P。
+/// 近几天发布的视频优先巡检（分P通常在这段时间补齐），更早的按顺序轮转。
+/// 返回本轮重置的视频数量。
+pub async fn check_submission_videos_for_new_parts(
+    bili_client: &BiliClient,
+    video_source: &VideoSourceEnum,
+    connection: &DatabaseConnection,
+) -> Result<usize> {
+    let VideoSourceEnum::Submission(submission_source) = video_source else {
+        return Ok(0);
+    };
+
+    // 更早的视频每轮最多巡检的数量，控制对 B站 的请求量
+    const BATCH: usize = 10;
+    // 近 N 天发布的视频每轮都巡检，数量再多也只取前 RECENT_BATCH 个
+    const RECENT_DAYS: i64 = 7;
+    const RECENT_BATCH: usize = 20;
+
+    let videos = video::Entity::find()
+        .filter(video_source.filter_expr())
+        .filter(video::Column::SinglePage.is_not_null())
+        .filter(video::Column::Valid.eq(true))
+        .filter(video::Column::Deleted.eq(0))
+        .filter(video::Column::AutoDownload.eq(true))
+        .order_by_desc(video::Column::Pubtime)
+        .order_by_desc(video::Column::Id)
+        .all(connection)
+        .await
+        .context("查询投稿视频失败")?;
+
+    if videos.is_empty() {
+        return Ok(0);
+    }
+
+    let recent_cutoff = crate::utils::time_format::beijing_now().naive_local() - chrono::Duration::days(RECENT_DAYS);
+    let (recent, mut older): (Vec<_>, Vec<_>) = videos.into_iter().partition(|v| v.pubtime >= recent_cutoff);
+
+    let mut candidates: Vec<video::Model> = recent.into_iter().take(RECENT_BATCH).collect();
+
+    if !older.is_empty() {
+        // 每个投稿源各自记录上次巡检位置，每轮从不同位置取一批，循环覆盖全部视频
+        let offset = {
+            let mut offsets = SUBMISSION_MULTIPAGE_CHECK_OFFSETS.lock().await;
+            let entry = offsets.entry(submission_source.id).or_insert(0);
+            let current = *entry;
+            *entry = (current + BATCH) % older.len();
+            current
+        };
+        older.rotate_left(offset);
+        candidates.extend(older.into_iter().take(BATCH));
+    }
+
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut updated = 0usize;
+    for video_model in candidates {
+        let local_page_count = page::Entity::find()
+            .filter(page::Column::VideoId.eq(video_model.id))
+            .count(connection)
+            .await
+            .context("查询视频分P数失败")? as i32;
+
+        let current_page_count = match Video::new(bili_client, video_model.bvid.clone()).get_view_info().await {
+            Ok(VideoInfo::Detail { pages, .. }) => pages.len() as i32,
+            // 特殊状态视频（数据异常/已失效）会解析为其他变体，跳过即可
+            Ok(_) => continue,
+            Err(err) => {
+                debug!(
+                    "投稿「{}」视频 {} 分P巡检失败（跳过）: {:#}",
+                    submission_source.upper_name, video_model.bvid, err
+                );
+                continue;
+            }
+        };
+
+        if reset_video_if_parts_increased(
+            &video_model,
+            local_page_count,
+            current_page_count,
+            &submission_source.upper_name,
+            connection,
+        )
+        .await?
+        {
+            updated += 1;
+        }
+    }
+
+    if updated > 0 {
+        notify_videos_changed();
+    }
+    Ok(updated)
+}
+
+/// 收藏夹多P视频分P巡检的轮转偏移（source_id -> 已巡检到的位置）
+static FAVORITE_MULTIPAGE_CHECK_OFFSETS: Lazy<AsyncMutex<HashMap<i32, usize>>> =
+    Lazy::new(|| AsyncMutex::new(HashMap::new()));
+
+/// 投稿源分P巡检的轮转偏移（source_id -> 已巡检到的位置）
+static SUBMISSION_MULTIPAGE_CHECK_OFFSETS: Lazy<AsyncMutex<HashMap<i32, usize>>> =
+    Lazy::new(|| AsyncMutex::new(HashMap::new()));
+
 /// 尝试创建 Page Model，基于 cid 判断是否已存在
 ///
 /// 处理逻辑：
@@ -1151,6 +1481,14 @@ pub async fn update_pages_model(pages: Vec<page::ActiveModel>, connection: &Data
         return Ok(());
     }
 
+    // 全局批量队列是进程级单例，worker 用的是「第一个触发它的连接」。如果拿的不是
+    // 全局数据库（测试库、临时库），请求会被写到 worker 那个库里去；直接写更安全，
+    // 语义完全一致（去重 + 单个事务），只是少了跨请求合并。
+    if crate::database::get_global_db().is_none() {
+        let merged_pages = dedupe_page_models(pages);
+        return write_merged_pages(merged_pages, connection).await;
+    }
+
     let (done_tx, done_rx) = oneshot::channel();
     {
         let mut queue = PAGE_MODEL_UPDATE_QUEUE.lock().await;
@@ -1209,6 +1547,62 @@ fn get_page_active_model_id(page: &page::ActiveModel) -> Option<i32> {
     }
 }
 
+/// 按分页 id 去重（同一 id 以最后出现的为准），没有 id 的模型原样透传。
+fn dedupe_page_models(pages: Vec<page::ActiveModel>) -> Vec<page::ActiveModel> {
+    let mut ordered_ids = Vec::new();
+    let mut deduped_pages = HashMap::new();
+    let mut passthrough_pages = Vec::new();
+    for page in pages {
+        if let Some(page_id) = get_page_active_model_id(&page) {
+            if !deduped_pages.contains_key(&page_id) {
+                ordered_ids.push(page_id);
+            }
+            deduped_pages.insert(page_id, page);
+        } else {
+            passthrough_pages.push(page);
+        }
+    }
+    let mut merged_pages = ordered_ids
+        .into_iter()
+        .filter_map(|page_id| deduped_pages.remove(&page_id))
+        .collect::<Vec<_>>();
+    merged_pages.extend(passthrough_pages);
+    merged_pages
+}
+
+/// 在一个事务里写入分页状态。
+async fn write_merged_pages(merged_pages: Vec<page::ActiveModel>, connection: &DatabaseConnection) -> Result<()> {
+    let affected_count = merged_pages.len();
+    let result = crate::database::run_traced_db_operation(
+        format!("utils.model.update_pages_model(count={affected_count})"),
+        async {
+            use sea_orm::TransactionTrait;
+
+            connection
+                .transaction::<_, (), DbErr>(move |txn| {
+                    Box::pin(async move {
+                        for page in merged_pages {
+                            page::Entity::update(page).exec(txn).await?;
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|err| match err {
+                    sea_orm::TransactionError::Connection(db_err) | sea_orm::TransactionError::Transaction(db_err) => {
+                        db_err
+                    }
+                })?;
+            Ok::<_, DbErr>(())
+        },
+    )
+    .await;
+    if result.is_ok() {
+        notify_videos_changed();
+    }
+    result.map_err(|error| anyhow!("{:#}", error))
+}
+
 async fn flush_batched_page_updates(connection: DatabaseConnection) {
     loop {
         let mut requests = {
@@ -1238,58 +1632,17 @@ async fn flush_batched_page_updates(connection: DatabaseConnection) {
             requests.append(&mut extra_requests);
         }
 
-        let mut ordered_ids = Vec::new();
-        let mut deduped_pages = HashMap::new();
-        let mut passthrough_pages = Vec::new();
-        for request in &requests {
-            for page in &request.pages {
-                if let Some(page_id) = get_page_active_model_id(page) {
-                    if !deduped_pages.contains_key(&page_id) {
-                        ordered_ids.push(page_id);
-                    }
-                    deduped_pages.insert(page_id, page.clone());
-                } else {
-                    passthrough_pages.push(page.clone());
-                }
-            }
-        }
-
-        let mut merged_pages = ordered_ids
-            .into_iter()
-            .filter_map(|page_id| deduped_pages.remove(&page_id))
-            .collect::<Vec<_>>();
-        merged_pages.extend(passthrough_pages);
-
-        let affected_count = merged_pages.len();
-        let result = crate::database::run_traced_db_operation(
-            format!("utils.model.update_pages_model(count={affected_count})"),
-            async {
-                use sea_orm::TransactionTrait;
-
-                connection
-                    .transaction::<_, (), DbErr>(move |txn| {
-                        Box::pin(async move {
-                            for page in merged_pages {
-                                page::Entity::update(page).exec(txn).await?;
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await
-                    .map_err(|err| match err {
-                        sea_orm::TransactionError::Connection(db_err)
-                        | sea_orm::TransactionError::Transaction(db_err) => db_err,
-                    })?;
-                Ok::<_, DbErr>(())
-            },
-        )
-        .await;
-
-        if result.is_ok() {
-            notify_videos_changed();
-        }
-
-        let error_text = result.err().map(|err| format!("{:#}", err));
+        // 合并本批所有请求的分页（同一 id 以最后一次为准），再一次性写入。
+        let merged_pages = dedupe_page_models(
+            requests
+                .iter()
+                .flat_map(|request| request.pages.iter().cloned())
+                .collect(),
+        );
+        let error_text = write_merged_pages(merged_pages, &connection)
+            .await
+            .err()
+            .map(|error| format!("{:#}", error));
         for request in requests {
             let _ = request.done_tx.send(match &error_text {
                 Some(err) => Err(err.clone()),
@@ -1469,6 +1822,410 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    /// collect_favorite_page_counts 只收集 type=2 普通视频的分P数，
+    /// 且忽略 page<=0 或 bvid 为空的条目（合集已在收藏夹流中展开）。
+    #[test]
+    fn collect_favorite_page_counts_filters_valid_entries() {
+        fn mk_favorite(bvid: &str, vtype: i32, page: i32) -> VideoInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": 1,
+                "type": vtype,
+                "title": "测试",
+                "intro": "",
+                "cover": "",
+                "upper": { "mid": 1, "name": "UP主", "face": "" },
+                "ctime": 1620000000,
+                "fav_time": 1620000000,
+                "pubtime": 1620000000,
+                "duration": 60,
+                "attr": 0,
+                "bvid": bvid,
+                "bv_id": bvid,
+                "page": page,
+            }))
+            .expect("收藏夹条目应能解析")
+        }
+
+        let videos = vec![
+            mk_favorite("BV1multi", 2, 16),
+            mk_favorite("BV1single", 2, 1),
+            mk_favorite("", 2, 5),        // bvid 为空：忽略
+            mk_favorite("BV1zero", 2, 0), // page 为 0：忽略
+        ];
+        let map = collect_favorite_page_counts(&videos);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("BV1multi"), Some(&16));
+        assert_eq!(map.get("BV1single"), Some(&1));
+    }
+
+    /// reset_video_if_parts_increased：当前分P数大于本地时重置视频，否则不动。
+    #[tokio::test]
+    async fn reset_video_if_parts_increased_only_resets_when_count_grew() {
+        use chrono::TimeZone;
+        let db = create_test_db("favorite-reset-helper").await;
+        let ts = chrono::Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+
+        let video_id = 3001;
+        video::ActiveModel {
+            id: Set(video_id),
+            collection_id: Set(None),
+            favorite_id: Set(Some(1)),
+            watch_later_id: Set(None),
+            submission_id: Set(None),
+            source_id: Set(None),
+            source_type: Set(None),
+            upper_id: Set(1),
+            upper_name: Set("UP主".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(None),
+            name: Set("多P视频".to_string()),
+            path: Set("/tmp/video".to_string()),
+            category: Set(2),
+            bvid: Set("BV1CV4y1e7qF".to_string()),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(ts.naive_utc()),
+            pubtime: Set(ts.naive_utc()),
+            favtime: Set(ts.naive_utc()),
+            download_status: Set(3),
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(Some(false)),
+            created_at: Set("2026-08-01 00:00:00".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(true),
+            cid: Set(None),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
+        }
+        .insert(&db)
+        .await
+        .expect("应能插入视频");
+
+        let video = video::Entity::find_by_id(video_id)
+            .one(&db)
+            .await
+            .expect("查询应成功")
+            .expect("视频应存在");
+
+        // 未增加（6 <= 6）：不重置
+        let reset = reset_video_if_parts_increased(&video, 6, 6, "测试收藏夹", &db)
+            .await
+            .expect("比较应成功");
+        assert!(!reset, "分P数未增加时不应重置");
+        let after = video::Entity::find_by_id(video_id)
+            .one(&db)
+            .await
+            .expect("查询应成功")
+            .expect("视频应存在");
+        assert_eq!(after.single_page, Some(false));
+        assert_eq!(after.download_status, 3);
+
+        // 增加（4 -> 6）：重置
+        let reset = reset_video_if_parts_increased(&video, 4, 6, "测试收藏夹", &db)
+            .await
+            .expect("比较应成功");
+        assert!(reset, "分P数增加时应重置");
+        let after = video::Entity::find_by_id(video_id)
+            .one(&db)
+            .await
+            .expect("查询应成功")
+            .expect("视频应存在");
+        assert_eq!(after.single_page, None, "应重置 single_page 以重新拉取详情");
+        assert_eq!(after.download_status, 0, "应重置下载状态");
+    }
+
+    /// 已下载完成的视频只有打上“详情待刷新”标记后，才会重新进入详情抓取阶段。
+    #[tokio::test]
+    async fn filter_unfilled_videos_includes_metadata_refresh_pending() {
+        let db = create_test_db("metadata-refresh-filter").await;
+        insert_test_video(&db, 9001, "联合投稿视频").await;
+
+        let all_ok: u32 = crate::utils::status::VideoStatus::from([crate::utils::status::STATUS_OK; 5]).into();
+        video::Entity::update(video::ActiveModel {
+            id: Set(9001),
+            download_status: Set(all_ok),
+            auto_download: Set(true),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .expect("应能更新视频状态");
+
+        let filled = filter_unfilled_videos(video::Column::Id.eq(9001), &db)
+            .await
+            .expect("查询应成功");
+        assert!(filled.is_empty(), "已完成的普通视频不应进入详情抓取");
+
+        video::Entity::update(video::ActiveModel {
+            id: Set(9001),
+            metadata_refresh_pending: Set(true),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .expect("应能标记详情待刷新");
+
+        let pending = filter_unfilled_videos(video::Column::Id.eq(9001), &db)
+            .await
+            .expect("查询应成功");
+        assert_eq!(pending.len(), 1, "打上详情待刷新标记后应重新进入详情抓取");
+        assert_eq!(pending[0].download_status, all_ok, "详情刷新不应重置原有下载状态");
+    }
+
+    /// Collection 变体经 into_simple_model 入库时应保留 season_id，
+    /// 这是收藏夹合集分集巡检追踪合集的基础。
+    #[test]
+    fn collection_into_simple_model_keeps_season_id() {
+        use chrono::TimeZone;
+        let ts = chrono::Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        let info = VideoInfo::Collection {
+            bvid: "BV1H2421A7kz".to_string(),
+            cover: String::new(),
+            ctime: ts,
+            pubtime: ts,
+            title: "测试分集".to_string(),
+            duration: Some(60),
+            arc: Some(serde_json::json!({"author": {"mid": 7920565}})),
+            season_id: Some("2337331".to_string()),
+        };
+        let model = info.into_simple_model();
+        match model.season_id {
+            sea_orm::ActiveValue::Set(Some(v)) => assert_eq!(v, "2337331"),
+            other => panic!("season_id 应被保留，实际: {:?}", other),
+        }
+    }
+
+    /// 分P巡检对非收藏夹源直接返回 0，不发起任何请求。
+    #[tokio::test]
+    async fn check_favorite_multipage_videos_skips_non_favorite_sources() {
+        let db = create_test_db("favorite-multipage-guard").await;
+        let source = VideoSourceEnum::WatchLater(watch_later::Model {
+            id: 1,
+            path: "/tmp/wl".to_string(),
+            created_at: "2026-08-01 00:00:00".to_string(),
+            latest_row_at: "1970-01-01 00:00:00".to_string(),
+            enabled: true,
+            scan_deleted_videos: false,
+            scan_deleted_videos_once: false,
+            filter_option: None,
+            keyword_filters: None,
+            keyword_filter_mode: None,
+            blacklist_keywords: None,
+            whitelist_keywords: None,
+            keyword_case_sensitive: false,
+            min_duration_seconds: None,
+            max_duration_seconds: None,
+            published_after: None,
+            published_before: None,
+            audio_only: false,
+            audio_only_m4a_only: false,
+            flat_folder: false,
+            split_chapters_after_download: false,
+            download_charge_videos: true,
+            download_danmaku: true,
+            download_subtitle: true,
+            download_ai_subtitle: true,
+            ai_subtitle_language: "zh-CN".to_string(),
+            ai_rename: false,
+            ai_rename_video_prompt: String::new(),
+            ai_rename_audio_prompt: String::new(),
+            ai_rename_enable_multi_page: false,
+            ai_rename_enable_collection: false,
+            ai_rename_enable_bangumi: false,
+            ai_rename_rename_parent_dir: false,
+        });
+        let client = crate::bilibili::BiliClient::new(String::new());
+        let count = check_favorite_multipage_videos_for_new_parts(&client, &source, &db)
+            .await
+            .expect("非收藏夹源应直接返回 0");
+        assert_eq!(count, 0);
+    }
+
+    async fn insert_test_submission_source(db: &DatabaseConnection, id: i32) -> submission::Model {
+        submission::ActiveModel {
+            id: Set(id),
+            upper_id: Set(1000 + i64::from(id)),
+            upper_name: Set(format!("测试UP{id}")),
+            path: Set(format!("/tmp/submission-{id}")),
+            created_at: Set("2026-09-01 00:00:00".to_string()),
+            latest_row_at: Set("2026-09-01 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            filter_option: Set(None),
+            selected_videos: Set(None),
+            keyword_filters: Set(None),
+            keyword_filter_mode: Set(None),
+            blacklist_keywords: Set(None),
+            whitelist_keywords: Set(None),
+            keyword_case_sensitive: Set(false),
+            min_duration_seconds: Set(None),
+            max_duration_seconds: Set(None),
+            published_after: Set(None),
+            published_before: Set(None),
+            audio_only: Set(false),
+            audio_only_m4a_only: Set(false),
+            flat_folder: Set(false),
+            split_chapters_after_download: Set(false),
+            download_charge_videos: Set(true),
+            download_danmaku: Set(true),
+            download_subtitle: Set(true),
+            download_ai_subtitle: Set(true),
+            ai_subtitle_language: Set("zh-CN".to_string()),
+            ai_rename: Set(false),
+            ai_rename_video_prompt: Set(String::new()),
+            ai_rename_audio_prompt: Set(String::new()),
+            ai_rename_enable_multi_page: Set(false),
+            ai_rename_enable_collection: Set(false),
+            ai_rename_enable_bangumi: Set(false),
+            ai_rename_rename_parent_dir: Set(false),
+            use_dynamic_api: Set(false),
+            dynamic_api_full_synced: Set(false),
+            last_scan_at: Set(None),
+            next_scan_at: Set(None),
+            no_update_streak: Set(0),
+        }
+        .insert(db)
+        .await
+        .expect("应能插入测试投稿源")
+    }
+
+    async fn insert_test_submission_video(
+        db: &DatabaseConnection,
+        id: i32,
+        submission_id: i32,
+        single_page: Option<bool>,
+        auto_download: bool,
+    ) {
+        let ts = chrono::DateTime::from_timestamp(1_789_551_231, 0).unwrap().naive_utc();
+        video::ActiveModel {
+            id: Set(id),
+            collection_id: Set(None),
+            favorite_id: Set(None),
+            watch_later_id: Set(None),
+            submission_id: Set(Some(submission_id)),
+            source_id: Set(None),
+            source_type: Set(Some(4)),
+            upper_id: Set(1000 + i64::from(submission_id)),
+            upper_name: Set("测试UP".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(Some(submission_id)),
+            name: Set(format!("测试投稿视频{id}")),
+            path: Set(String::new()),
+            category: Set(2),
+            bvid: Set(format!("BV1TEST{id:06}")),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(ts),
+            pubtime: Set(ts),
+            favtime: Set(ts),
+            download_status: Set(0),
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(single_page),
+            created_at: Set("2026-09-16 17:33:51".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(auto_download),
+            cid: Set(None),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
+        }
+        .insert(db)
+        .await
+        .expect("应能插入测试投稿视频");
+    }
+
+    /// 分P巡检对非投稿源直接返回 0，不发起任何请求。
+    #[tokio::test]
+    async fn check_submission_videos_skips_non_submission_sources() {
+        let db = create_test_db("submission-multipage-guard").await;
+        let source = VideoSourceEnum::WatchLater(watch_later::Model {
+            id: 1,
+            path: "/tmp/wl".to_string(),
+            created_at: "2026-08-01 00:00:00".to_string(),
+            latest_row_at: "1970-01-01 00:00:00".to_string(),
+            enabled: true,
+            scan_deleted_videos: false,
+            scan_deleted_videos_once: false,
+            filter_option: None,
+            keyword_filters: None,
+            keyword_filter_mode: None,
+            blacklist_keywords: None,
+            whitelist_keywords: None,
+            keyword_case_sensitive: false,
+            min_duration_seconds: None,
+            max_duration_seconds: None,
+            published_after: None,
+            published_before: None,
+            audio_only: false,
+            audio_only_m4a_only: false,
+            flat_folder: false,
+            split_chapters_after_download: false,
+            download_charge_videos: true,
+            download_danmaku: true,
+            download_subtitle: true,
+            download_ai_subtitle: true,
+            ai_subtitle_language: "zh-CN".to_string(),
+            ai_rename: false,
+            ai_rename_video_prompt: String::new(),
+            ai_rename_audio_prompt: String::new(),
+            ai_rename_enable_multi_page: false,
+            ai_rename_enable_collection: false,
+            ai_rename_enable_bangumi: false,
+            ai_rename_rename_parent_dir: false,
+        });
+        let client = crate::bilibili::BiliClient::new(String::new());
+        let count = check_submission_videos_for_new_parts(&client, &source, &db)
+            .await
+            .expect("非投稿源应直接返回 0");
+        assert_eq!(count, 0);
+    }
+
+    /// 分P巡检只挑「已经填充过详情」的视频（single_page 非空），
+    /// 避免和详情填充阶段重复请求。
+    #[tokio::test]
+    async fn check_submission_videos_skips_videos_pending_detail() {
+        let db = create_test_db("submission-multipage-pending").await;
+        let source_model = insert_test_submission_source(&db, 7).await;
+        // single_page 为空 = 还没拉过详情，不应被分P巡检挑中
+        insert_test_submission_video(&db, 7001, 7, None, true).await;
+        // auto_download = false（历史投稿未勾选）也不应被巡检
+        insert_test_submission_video(&db, 7002, 7, Some(true), false).await;
+
+        let client = crate::bilibili::BiliClient::new(String::new());
+        let count = check_submission_videos_for_new_parts(&client, &VideoSourceEnum::Submission(source_model), &db)
+            .await
+            .expect("没有可巡检视频时应直接返回 0");
+        assert_eq!(count, 0, "待填充详情 / 未自动下载的视频不应触发巡检请求");
+    }
+
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
         dir.push(format!("bili-sync-model-{}-{}", prefix, uuid::Uuid::new_v4()));
@@ -1547,6 +2304,8 @@ mod tests {
             is_charge_video: Set(false),
             charge_can_play: Set(false),
             total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
         .insert(db)
         .await
@@ -1583,6 +2342,182 @@ mod tests {
         .insert(db)
         .await
         .expect("应能插入测试分页");
+    }
+
+    /// 收藏夹源检测到 B站 当前分P数大于本地分P数时，应重置视频
+    /// 的 single_page/download_status，使其重新进入详情填充阶段。
+    #[tokio::test]
+    async fn check_favorite_videos_for_new_parts_resets_video_when_page_count_increased() {
+        use chrono::TimeZone;
+
+        let db = create_test_db("favorite-page-reset").await;
+        let ts = chrono::Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+
+        // 插入收藏夹源
+        let fav_id = 10001;
+        favorite::ActiveModel {
+            id: Set(fav_id),
+            f_id: Set(1087857200),
+            name: Set("测试收藏夹".to_string()),
+            path: Set("/tmp/fav".to_string()),
+            created_at: Set("2026-08-01 00:00:00".to_string()),
+            latest_row_at: Set("1970-01-01 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            filter_option: Set(None),
+            keyword_filters: Set(None),
+            keyword_filter_mode: Set(None),
+            blacklist_keywords: Set(None),
+            whitelist_keywords: Set(None),
+            keyword_case_sensitive: Set(false),
+            min_duration_seconds: Set(None),
+            max_duration_seconds: Set(None),
+            published_after: Set(None),
+            published_before: Set(None),
+            audio_only: Set(false),
+            audio_only_m4a_only: Set(false),
+            flat_folder: Set(false),
+            split_chapters_after_download: Set(false),
+            download_charge_videos: Set(true),
+            download_danmaku: Set(true),
+            download_subtitle: Set(true),
+            download_ai_subtitle: Set(true),
+            ai_subtitle_language: Set("zh-CN".to_string()),
+            ai_rename: Set(false),
+            ai_rename_video_prompt: Set(String::new()),
+            ai_rename_audio_prompt: Set(String::new()),
+            ai_rename_enable_multi_page: Set(false),
+            ai_rename_enable_collection: Set(false),
+            ai_rename_enable_bangumi: Set(false),
+            ai_rename_rename_parent_dir: Set(false),
+        }
+        .insert(&db)
+        .await
+        .expect("应能插入收藏夹源");
+
+        // 插入一个已填充详情的多P视频（本地 4 个分P）
+        let video_id = 2001;
+        video::ActiveModel {
+            id: Set(video_id),
+            collection_id: Set(None),
+            favorite_id: Set(Some(fav_id)),
+            watch_later_id: Set(None),
+            submission_id: Set(None),
+            source_id: Set(None),
+            source_type: Set(None),
+            upper_id: Set(1),
+            upper_name: Set("UP主".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(None),
+            name: Set("多P视频".to_string()),
+            path: Set("/tmp/fav/video".to_string()),
+            category: Set(2),
+            bvid: Set("BV1CV4y1e7qF".to_string()),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(ts.naive_utc()),
+            pubtime: Set(ts.naive_utc()),
+            favtime: Set(ts.naive_utc()),
+            download_status: Set(3), // 已完成的下载状态
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(Some(false)),
+            created_at: Set("2026-08-01 00:00:00".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(true),
+            cid: Set(Some(1224527561)),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
+        }
+        .insert(&db)
+        .await
+        .expect("应能插入视频");
+
+        // 插入 4 个已存在分P
+        for i in 1..=4 {
+            page::ActiveModel {
+                id: NotSet,
+                video_id: Set(video_id),
+                cid: Set(1000 + i64::from(i)),
+                pid: Set(i),
+                name: Set(format!("P{i}")),
+                width: Set(None),
+                height: Set(None),
+                duration: Set(60),
+                image: Set(None),
+                download_status: Set(3),
+                path: Set(Some(format!("/tmp/fav/video/P{i}.mp4"))),
+                file_size_bytes: Set(Some(100)),
+                video_stream_size_bytes: Set(None),
+                audio_stream_size_bytes: Set(None),
+                created_at: Set("2026-08-01 00:00:00".to_string()),
+                play_video_streams: Set(None),
+                play_audio_streams: Set(None),
+                play_subtitle_streams: Set(None),
+                play_streams_updated_at: Set(None),
+                danmaku_last_synced_at: Set(None),
+                danmaku_sync_generation: Set(0),
+                danmaku_cid_snapshot: Set(None),
+                danmaku_last_write_count: Set(0),
+                ai_renamed: NotSet,
+            }
+            .insert(&db)
+            .await
+            .expect("应能插入分P");
+        }
+
+        let source = VideoSourceEnum::Favorite(
+            favorite::Entity::find_by_id(fav_id)
+                .one(&db)
+                .await
+                .expect("查询收藏夹源应成功")
+                .expect("收藏夹源应存在"),
+        );
+        let page_map = collect_favorite_page_counts(&[serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "type": 2,
+            "title": "多P视频",
+            "intro": "",
+            "cover": "",
+            "upper": { "mid": 1, "name": "UP主", "face": "" },
+            "ctime": 1620000000,
+            "fav_time": 1620000000,
+            "pubtime": 1620000000,
+            "attr": 0,
+            "bvid": "BV1CV4y1e7qF",
+            "page": 6,
+        }))
+        .expect("收藏夹条目应能解析")]);
+
+        assert_eq!(page_map.get("BV1CV4y1e7qF"), Some(&6));
+        check_favorite_videos_for_new_parts(page_map, &source, &db)
+            .await
+            .expect("分P检测应成功");
+
+        let updated = video::Entity::find_by_id(video_id)
+            .one(&db)
+            .await
+            .expect("应能找到视频");
+        let updated = updated.expect("视频应存在");
+        assert_eq!(
+            updated.single_page, None,
+            "检测到新增分P后应重置 single_page 以重新拉取详情"
+        );
+        assert_eq!(updated.download_status, 0, "检测到新增分P后应重置下载状态");
     }
 
     fn create_file_with_size(root: &Path, name: &str, size: usize) -> String {
@@ -1793,6 +2728,31 @@ mod tests {
         assert_eq!(pages[0].file_size_bytes, Some(32));
         assert_eq!(pages[1].download_status, 8);
         assert_eq!(pages[1].file_size_bytes, Some(18));
+    }
+
+    #[tokio::test]
+    async fn dedupe_page_models_keeps_last_value_per_id() {
+        let db = create_test_db("dedupe-pages").await;
+        insert_test_video(&db, 1, "测试视频").await;
+        insert_test_page(&db, 1, 1, Some("/tmp/page-1.m4s".to_string())).await;
+
+        let base: page::ActiveModel = page::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .expect("应能查询分页")
+            .expect("分页应存在")
+            .into();
+        let mut first = base.clone();
+        first.download_status = Set(3);
+        let mut second = base;
+        second.download_status = Set(5);
+
+        let merged = dedupe_page_models(vec![first, second]);
+        assert_eq!(merged.len(), 1, "同一分页 id 只应保留一条");
+        match &merged[0].download_status {
+            sea_orm::ActiveValue::Set(value) => assert_eq!(*value, 5),
+            other => panic!("分页状态应为 Set(5)，实际 {other:?}"),
+        }
     }
 
     #[tokio::test]

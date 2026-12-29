@@ -444,7 +444,7 @@ impl NFO<'_> {
                                 })
                                 .await?;
                         }
-                    } else if let Some(ref staff_info) = movie.staff_info {
+                    } else if let Some(staff_info) = movie.staff_info {
                         // 使用联合投稿的staff信息（包含头像）
                         let staff_list = Self::parse_staff_info(staff_info);
                         for (index, (mid, name, title, face)) in staff_list.iter().enumerate() {
@@ -854,7 +854,7 @@ impl NFO<'_> {
                                 })
                                 .await?;
                         }
-                    } else if let Some(ref staff_info) = tvshow.staff_info {
+                    } else if let Some(staff_info) = tvshow.staff_info {
                         // 使用联合投稿的staff信息（包含头像）
                         let staff_list = Self::parse_staff_info(staff_info);
                         for (index, (mid, name, title, face)) in staff_list.iter().enumerate() {
@@ -1217,7 +1217,7 @@ impl NFO<'_> {
                                 })
                                 .await?;
                         }
-                    } else if let Some(ref staff_info) = episode.staff_info {
+                    } else if let Some(staff_info) = episode.staff_info {
                         let staff_list = Self::parse_staff_info(staff_info);
                         for (index, (mid, name, title, face)) in staff_list.iter().enumerate() {
                             let mid_value = *mid;
@@ -1579,7 +1579,7 @@ impl NFO<'_> {
                                 })
                                 .await?;
                         }
-                    } else if let Some(ref staff_info) = season.staff_info {
+                    } else if let Some(staff_info) = season.staff_info {
                         // 使用联合投稿的staff信息（包含头像）
                         let staff_list = Self::parse_staff_info(staff_info);
                         for (index, (mid, name, title, face)) in staff_list.iter().enumerate() {
@@ -1868,8 +1868,10 @@ impl NFO<'_> {
     /// 验证NFO数据的有效性
     fn validate_nfo_data(name: &str, bvid: &str, _upper_name: &str) -> bool {
         // 检查基本字段是否有效
-        !name.trim().is_empty() && !bvid.trim().is_empty() && bvid.starts_with("BV") && bvid.len() >= 10
-        // BV号最少10位
+        // BV号最少10位；课程（pugv）等没有真实 BV 号的内容用 `av<aid>` 占位，同样视为有效
+        let bvid = bvid.trim();
+        let valid_bvid = (bvid.starts_with("BV") && bvid.len() >= 10) || crate::bilibili::is_av_id(bvid);
+        !name.trim().is_empty() && valid_bvid
     }
 
     fn format_plot_with_bvid(bvid: &str, intro: &str) -> String {

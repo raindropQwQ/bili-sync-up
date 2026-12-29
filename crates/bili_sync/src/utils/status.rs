@@ -2,6 +2,12 @@ use crate::error::ExecutionStatus;
 
 pub(super) static STATUS_MAX_RETRY: u32 = 0b100;
 pub static STATUS_OK: u32 = 0b111;
+/// 表示该子任务对应的作品已经失效（作者删除或设为私密）。
+///
+/// 它不是「失败」：重试也不会成功，所以子任务不再进入重试；
+/// 同时也不是「成功」，前端据此显示「已删除」而不是「部分失败」。
+/// `reset_failed` 会把它清回 `0b000`，用户手动重置后可以重新尝试。
+pub static STATUS_UNAVAILABLE: u32 = 0b110;
 pub static STATUS_COMPLETED: u32 = 1 << 31;
 
 /// 用来表示下载的状态，不想写太多列了，所以仅使用一个 u32 表示。
@@ -64,6 +70,17 @@ impl<const N: usize> Status<N> {
             self.set_completed(false);
         }
         changed
+    }
+
+    /// 把所有子任务标记为「作品已失效」（STATUS_UNAVAILABLE），并打上完成标记。
+    ///
+    /// 用于作者删除/设为私密这类永久不可用的作品：既不再重试，也不显示成失败，
+    /// 前端可以据此显示「已删除」；用户 reset 后 `reset_failed` 会清回未开始。
+    pub fn mark_unavailable(&mut self) {
+        for i in 0..N {
+            self.set_status(i, STATUS_UNAVAILABLE);
+        }
+        self.set_completed(true);
     }
 
     /// 覆盖某个子任务的状态
@@ -143,6 +160,15 @@ impl<const N: usize> Status<N> {
                 ExecutionStatus::Failed(_) | ExecutionStatus::ClassifiedFailed(_) => self.plus_one(offset),
                 // Cancelled：用户暂停/取消导致提前结束，不改变子任务状态，便于恢复后继续执行
                 ExecutionStatus::Cancelled => {}
+                // RetryLater：结果不完整，只递增计数、不置 STATUS_OK，留待下一轮重试；
+                // 计数逼近上限时按完成收尾，避免无字幕视频让整页永远无法标记 completed。
+                ExecutionStatus::RetryLater(_) => {
+                    if self.get_status(offset) + 1 < STATUS_MAX_RETRY {
+                        self.plus_one(offset);
+                    } else {
+                        self.set_ok(offset);
+                    }
+                }
                 _ => {}
             }
         }
@@ -190,6 +216,8 @@ pub const VIDEO_STATUS_UPPER_FACE_INDEX: usize = 2;
 pub const VIDEO_STATUS_PAGE_DOWNLOAD_INDEX: usize = 4;
 
 pub const PAGE_STATUS_NFO_INDEX: usize = 2;
+/// PageStatus 的第 4 个子任务是「字幕」。
+pub const PAGE_STATUS_SUBTITLE_INDEX: usize = 4;
 
 /// 包含五个子任务，从前到后依次是：视频封面、视频信息、Up 主头像、Up 主信息、分 P 下载
 pub type VideoStatus = Status<5>;
@@ -297,5 +325,66 @@ mod test {
         status.set(4, 7);
         assert!(status.get_completed());
         assert_eq!(<[u32; 5]>::from(status), [4, 7, 7, 7, 7]);
+    }
+
+    /// 回归：空字幕结果曾被记为 `Succeeded`，字幕位被永久写成 `STATUS_OK`，
+    /// 之后即使上游补上 AI 轨（或用户补了 Cookie）也再不会进入字幕子任务。
+    #[test]
+    fn test_retry_later_keeps_subtitle_slot_runnable_then_settles() {
+        let mut status = PageStatus::default();
+        // ExecutionStatus 未实现 Clone，不能用 `vec![x; 5]`
+        let mut results: Vec<ExecutionStatus> = (0..5).map(|_| ExecutionStatus::Succeeded).collect();
+        results[PAGE_STATUS_SUBTITLE_INDEX] = ExecutionStatus::RetryLater(anyhow!("本轮无字幕轨"));
+
+        status.update_status(&results);
+        assert_eq!(status.get(PAGE_STATUS_SUBTITLE_INDEX), 1);
+        assert!(status.should_run()[PAGE_STATUS_SUBTITLE_INDEX]);
+        assert!(!status.get_completed(), "结果不完整时不能把整页标记成已完成");
+
+        // 有限退避：1 -> 2 -> 3，每一轮都还有机会重新拉取
+        for expected in [2, 3] {
+            status.update_status(&results);
+            assert_eq!(status.get(PAGE_STATUS_SUBTITLE_INDEX), expected);
+            assert!(status.should_run()[PAGE_STATUS_SUBTITLE_INDEX]);
+        }
+
+        // 达到上限后按完成收尾，避免「本来就没有字幕的视频」永远卡住整页
+        status.update_status(&results);
+        assert_eq!(status.get(PAGE_STATUS_SUBTITLE_INDEX), STATUS_OK);
+        assert!(!status.should_run()[PAGE_STATUS_SUBTITLE_INDEX]);
+        assert!(status.get_completed());
+    }
+
+    #[test]
+    fn test_mark_unavailable_sets_all_subtasks_and_completes() {
+        let mut status = VideoStatus::from([7, 1, 0, 4, 7]);
+        assert!(!status.get_completed());
+        status.mark_unavailable();
+        assert_eq!(<[u32; 5]>::from(status), [6, 6, 6, 6, 6]);
+        assert!(status.get_completed());
+        assert_eq!(status.should_run(), [false; 5]);
+        assert_eq!(status.get(0), STATUS_UNAVAILABLE);
+    }
+
+    #[test]
+    fn test_reset_failed_clears_unavailable_back_to_pending() {
+        let mut status = PageStatus::default();
+        status.mark_unavailable();
+        assert!(status.get_completed());
+        assert!(status.reset_failed(), "reset_failed 应把 6 重置为 0");
+        assert_eq!(<[u32; 5]>::from(status), [0; 5]);
+        assert!(!status.get_completed());
+        assert_eq!(status.should_run(), [true; 5]);
+    }
+
+    #[test]
+    fn test_succeeded_still_freezes_subtitle_slot() {
+        let mut status = PageStatus::default();
+        // ExecutionStatus 未实现 Clone，不能用 `vec![x; 5]`
+        let mut results: Vec<ExecutionStatus> = (0..5).map(|_| ExecutionStatus::Succeeded).collect();
+        results[PAGE_STATUS_SUBTITLE_INDEX] = ExecutionStatus::Succeeded;
+        status.update_status(&results);
+        assert_eq!(status.get(PAGE_STATUS_SUBTITLE_INDEX), STATUS_OK);
+        assert!(!status.should_run()[PAGE_STATUS_SUBTITLE_INDEX]);
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::{convert::Infallible, time::Duration as StdDuration};
 
 use anyhow::{anyhow, Context, Result};
-use axum::extract::{Extension, Json, Path, Query};
+use axum::extract::{Extension, Json, Multipart, Path, Query};
 use axum::http::{header::IF_NONE_MATCH, HeaderMap};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
@@ -13,7 +13,10 @@ use html_escape::decode_html_entities;
 
 use crate::http::headers::{create_api_headers, create_image_headers};
 use crate::utils::time_format::{now_standard_string, to_standard_string};
-use bili_sync_entity::{collection, favorite, page, submission, video, video_source, watch_later};
+use bili_sync_entity::{
+    collection, favorite, page, submission, video, video_source, watch_later, youtube_source, youtube_video,
+    VIDEO_SOURCE_TYPE_MANGA, VIDEO_SOURCE_TYPE_PUGV,
+};
 use bili_sync_migration::Expr;
 use reqwest;
 use sea_orm::{
@@ -39,13 +42,13 @@ use crate::api::response::{
     AddVideoSourceResponse, BangumiSeasonInfo, BangumiSourceListResponse, BangumiSourceOption,
     BetaImageUpdateStatusResponse, ConfigChangeInfo, ConfigHistoryResponse, ConfigItemResponse,
     ConfigMigrationReportResponse, ConfigMigrationStatusResponse, ConfigReloadResponse, ConfigResponse,
-    ConfigValidationResponse, CredentialFieldStatus, CredentialRefreshTestResponse, DashBoardResponse,
-    DeleteVideoResponse, DeleteVideoSourceResponse, FilenamePreviewFile, FilenamePreviewItem, FilenamePreviewResponse,
-    HotReloadStatusResponse, InitialSetupCheckResponse, MonitoringStatus, PageInfo, QRGenerateResponse, QRPollResponse,
-    QRUserInfo, RefreshDanmakuResponse, ResetAllVideosResponse, ResetVideoResponse, ResetVideoSourcePathResponse,
-    RetryChargeVideosResponse, SetupAuthTokenResponse, SubmissionVideosResponse, UpdateConfigResponse,
-    UpdateCredentialResponse, UpdateVideoStatusResponse, VideoInfo, VideoResponse, VideoSource, VideoSourceTag,
-    VideoSourcesResponse, VideosResponse,
+    ConfigValidationResponse, CredentialClearResponse, CredentialFieldStatus, CredentialRefreshTestResponse,
+    DashBoardResponse, DeleteVideoResponse, DeleteVideoSourceResponse, FilenamePreviewFile, FilenamePreviewItem,
+    FilenamePreviewResponse, HotReloadStatusResponse, InitialSetupCheckResponse, MonitoringStatus, PageInfo,
+    QRGenerateResponse, QRPollResponse, QRUserInfo, RefreshDanmakuResponse, ResetAllVideosResponse, ResetVideoResponse,
+    ResetVideoSourcePathResponse, RetryChargeVideosResponse, SetupAuthTokenResponse, SubmissionVideosResponse,
+    UpdateConfigResponse, UpdateCredentialResponse, UpdateVideoStatusResponse, VideoInfo, VideoResponse, VideoSource,
+    VideoSourceTag, VideoSourcesResponse, VideosResponse,
 };
 use crate::api::wrapper::{ApiError, ApiResponse};
 use crate::bilibili::{FilterOption, DEFAULT_AI_SUBTITLE_LANGUAGE};
@@ -55,7 +58,8 @@ use crate::utils::live_updates::{
 };
 use crate::utils::model::{is_video_file_size_backfill_pending, queue_video_file_size_backfill};
 use crate::utils::status::{
-    PageStatus, VideoStatus, PAGE_STATUS_NFO_INDEX, VIDEO_STATUS_NFO_INDEX, VIDEO_STATUS_PAGE_DOWNLOAD_INDEX,
+    PageStatus, VideoStatus, PAGE_STATUS_NFO_INDEX, PAGE_STATUS_SUBTITLE_INDEX, VIDEO_STATUS_NFO_INDEX,
+    VIDEO_STATUS_PAGE_DOWNLOAD_INDEX,
 };
 
 const PAGE_STATUS_VIDEO_INDEX: usize = 1;
@@ -125,6 +129,8 @@ struct SourceChargeVisibilityFilters {
     submission: Option<i32>,
     watch_later: Option<i32>,
     bangumi: Option<i32>,
+    pugv: Option<i32>,
+    manga: Option<i32>,
 }
 
 impl From<&VideosRequest> for SourceChargeVisibilityFilters {
@@ -135,6 +141,8 @@ impl From<&VideosRequest> for SourceChargeVisibilityFilters {
             submission: params.submission,
             watch_later: params.watch_later,
             bangumi: params.bangumi,
+            pugv: params.pugv,
+            manga: params.manga,
         }
     }
 }
@@ -147,6 +155,8 @@ impl From<&ResetSpecificTasksRequest> for SourceChargeVisibilityFilters {
             submission: params.submission,
             watch_later: params.watch_later,
             bangumi: params.bangumi,
+            pugv: params.pugv,
+            manga: params.manga,
         }
     }
 }
@@ -158,6 +168,8 @@ impl SourceChargeVisibilityFilters {
             || self.submission.is_some()
             || self.watch_later.is_some()
             || self.bangumi.is_some()
+            || self.pugv.is_some()
+            || self.manga.is_some()
     }
 }
 
@@ -199,7 +211,7 @@ async fn source_download_charge_videos_enabled(
                 .one(db)
                 .await?
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             video_source::Entity::find_by_id(source_id)
                 .select_only()
                 .column(video_source::Column::DownloadChargeVideos)
@@ -219,6 +231,14 @@ async fn should_hide_charge_videos_for_source_filters(
 ) -> Result<bool, ApiError> {
     if let Some(id) = filters.bangumi {
         return Ok(!source_download_charge_videos_enabled(db, "bangumi", id).await?);
+    }
+
+    if let Some(id) = filters.pugv {
+        return Ok(!source_download_charge_videos_enabled(db, "pugv", id).await?);
+    }
+
+    if let Some(id) = filters.manga {
+        return Ok(!source_download_charge_videos_enabled(db, "manga", id).await?);
     }
 
     for (source_type, id) in [
@@ -326,8 +346,9 @@ mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }
 
-static BETA_IMAGE_UPDATE_CACHE: Lazy<RwLock<Option<(DateTime<Utc>, BetaImageUpdateStatusResponse)>>> =
-    Lazy::new(|| RwLock::new(None));
+type BetaImageUpdateCacheEntry = (DateTime<Utc>, BetaImageUpdateStatusResponse);
+type BetaImageUpdateCache = Lazy<RwLock<Option<BetaImageUpdateCacheEntry>>>;
+static BETA_IMAGE_UPDATE_CACHE: BetaImageUpdateCache = Lazy::new(|| RwLock::new(None));
 const BETA_IMAGE_UPDATE_CACHE_TTL_SECONDS: i64 = 10 * 60;
 const IMAGE_PROXY_CACHE_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const IMAGE_PROXY_CACHE_CLEANUP_INTERVAL_SECONDS: i64 = 6 * 60 * 60;
@@ -742,7 +763,115 @@ fn is_dangerous_path_for_deletion(path: &str) -> bool {
     false
 }
 
+fn normalized_library_path(path: &str) -> String {
+    let normalized = normalize_file_path(path).trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn library_paths_overlap(left: &str, right: &str) -> bool {
+    let left = normalized_library_path(left);
+    let right = normalized_library_path(right);
+    left == right || left.starts_with(&format!("{right}/")) || right.starts_with(&format!("{left}/"))
+}
+
+async fn external_source_path_is_shared(
+    conn: &impl ConnectionTrait,
+    excluded_external_source_id: i32,
+    path: &str,
+) -> Result<bool> {
+    let external_sources = youtube_source::Entity::find()
+        .filter(youtube_source::Column::Id.ne(excluded_external_source_id))
+        .all(conn)
+        .await?;
+    if external_sources
+        .iter()
+        .any(|source| library_paths_overlap(path, &source.path))
+    {
+        return Ok(true);
+    }
+
+    if collection::Entity::find()
+        .all(conn)
+        .await?
+        .iter()
+        .any(|source| library_paths_overlap(path, &source.path))
+        || favorite::Entity::find()
+            .all(conn)
+            .await?
+            .iter()
+            .any(|source| library_paths_overlap(path, &source.path))
+        || submission::Entity::find()
+            .all(conn)
+            .await?
+            .iter()
+            .any(|source| library_paths_overlap(path, &source.path))
+        || watch_later::Entity::find()
+            .all(conn)
+            .await?
+            .iter()
+            .any(|source| library_paths_overlap(path, &source.path))
+        || video_source::Entity::find()
+            .all(conn)
+            .await?
+            .iter()
+            .any(|source| library_paths_overlap(path, &source.path))
+    {
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 /// 删除指定目录（仅当目录存在且为空）
+/// 删除合集根目录里由本来源生成的 `tvshow.nfo` / `season.nfo` 与四张封面。
+///
+/// 这些文件没有视频文件名前缀，删除源时按 `output_path` 逐个删文件永远碰不到，
+/// 于是删完源还会留在目录里。只有 `tvshow.nfo` 确实带本来源链接时才动手，避免误删
+/// 同目录下别人的元数据；目录与其他来源共享时只删 NFO，不动图片。
+fn remove_owned_series_sidecars(base: &std::path::Path, source_url: &str, shared_path: bool) -> usize {
+    if base.as_os_str().is_empty() || source_url.trim().is_empty() {
+        return 0;
+    }
+    let escaped_source_url = quick_xml::escape::escape(source_url).into_owned();
+    // 平铺目录时合集文件就在源目录；Season 结构时在下一层合集目录里。
+    let mut candidates = vec![base.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                candidates.push(entry.path());
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for dir in candidates {
+        let tvshow = dir.join("tvshow.nfo");
+        let owned = std::fs::read_to_string(&tvshow)
+            .map(|contents| contents.contains(&escaped_source_url))
+            .unwrap_or(false);
+        if !owned {
+            continue;
+        }
+        for name in ["tvshow.nfo", "season.nfo"] {
+            if std::fs::remove_file(dir.join(name)).is_ok() {
+                removed += 1;
+            }
+        }
+        if !shared_path {
+            for name in ["poster.jpg", "folder.jpg", "landscape.jpg", "fanart.jpg"] {
+                if std::fs::remove_file(dir.join(name)).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 fn cleanup_empty_dir_if_empty(dir: &str, label: &str) {
     use std::fs;
     use std::path::Path;
@@ -887,7 +1016,7 @@ async fn collect_video_source_base_paths(
 fn process_path_with_filenamify(input: &str) -> String {
     // 修复：采用与下载流程相同的两阶段处理
     // 阶段1：先对内容进行安全化，保护模板分隔符
-    let temp_placeholder = "🔒TEMP_PATH_SEP🔒";
+    let temp_placeholder = "\u{E001}TEMP_PATH_SEP\u{E001}";
     let protected_input = input.replace("___PATH_SEP___", temp_placeholder);
 
     // 阶段2：对保护后的内容进行安全化处理（内容中的斜杠会被转换为下划线）
@@ -1073,6 +1202,8 @@ mod rename_tests {
             is_charge_video: Set(false),
             charge_can_play: Set(false),
             total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
         .insert(db.as_ref())
         .await
@@ -1137,6 +1268,7 @@ mod rename_tests {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+    use sea_orm::Database;
     use std::fs;
     use std::path::PathBuf;
 
@@ -1175,6 +1307,139 @@ mod cleanup_tests {
 
         assert!(base.exists(), "deleted_path 等于 stop_at 时应直接返回");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_library_path_overlap_handles_windows_style_paths() {
+        assert!(library_paths_overlap(
+            r"F:\Downloads\测试douyin\作者A",
+            r"F:/Downloads/测试douyin/作者A"
+        ));
+        assert!(library_paths_overlap(
+            r"F:\Downloads\测试douyin",
+            r"F:\Downloads\测试douyin\作者A"
+        ));
+        assert!(!library_paths_overlap(
+            r"F:\Downloads\测试douyin\作者A",
+            r"F:\Downloads\测试douyin\作者B"
+        ));
+    }
+
+    #[tokio::test]
+    async fn external_non_flat_cleanup_removes_complete_source_directory() {
+        let root = unique_temp_dir("external-source-complete");
+        let base = root.join("抖音作者");
+        let video_dir = base.join("视频目录");
+        fs::create_dir_all(video_dir.join("视频-images")).unwrap();
+        let output = video_dir.join("视频.mp4");
+        fs::write(&output, b"media").unwrap();
+        fs::write(video_dir.join("视频.nfo"), b"nfo").unwrap();
+        fs::write(video_dir.join("视频-images").join("01.jpg"), b"image").unwrap();
+        fs::write(base.join("person.nfo"), b"person").unwrap();
+        fs::write(base.join("folder.jpg"), b"avatar").unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+
+        execute_local_source_cleanup_plan(
+            &db,
+            LocalSourceCleanupPlan::External {
+                log_name: "抖音视频源测试".to_string(),
+                platform_label: "抖音",
+                base_path: base.to_string_lossy().into_owned(),
+                flat_folder: false,
+                remove_base_dir: true,
+                output_paths: vec![output.to_string_lossy().into_owned()],
+                source_url: String::new(),
+                shared_path: false,
+            },
+        )
+        .await;
+
+        assert!(
+            !base.exists(),
+            "非平铺外部平台源应连同头像、person.nfo 和图文原图完整删除"
+        );
+        assert!(root.exists(), "不应删除视频源基础目录之外的父目录");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn external_flat_cleanup_removes_owned_series_sidecars() {
+        // 合集级图片与 tvshow/season.nfo 没有视频文件名前缀，删源时必须能一起清掉，
+        // 否则会一直留在目录里（用户看到的就是「删了源，poster/fanart 还在」）。
+        let root = unique_temp_dir("external-source-series");
+        fs::create_dir_all(&root).unwrap();
+        let source_url = "https://www.douyin.com/collection/7651094555982301227";
+        let output = root.join("S01E01 - x.mp4");
+        fs::write(&output, b"media").unwrap();
+        fs::write(
+            root.join("tvshow.nfo"),
+            format!(r#"<uniqueid type="douyin">{source_url}</uniqueid>"#),
+        )
+        .unwrap();
+        for name in ["poster.jpg", "folder.jpg", "landscape.jpg", "fanart.jpg", "season.nfo"] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        fs::write(root.join("保留.txt"), b"keep").unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+
+        execute_local_source_cleanup_plan(
+            &db,
+            LocalSourceCleanupPlan::External {
+                log_name: "抖音视频源测试".to_string(),
+                platform_label: "抖音",
+                base_path: root.to_string_lossy().into_owned(),
+                flat_folder: true,
+                remove_base_dir: false,
+                output_paths: vec![output.to_string_lossy().into_owned()],
+                source_url: source_url.to_string(),
+                shared_path: false,
+            },
+        )
+        .await;
+
+        assert!(!root.join("tvshow.nfo").exists(), "属于本源生成的 tvshow.nfo 应删除");
+        assert!(!root.join("season.nfo").exists());
+        for name in ["poster.jpg", "folder.jpg", "landscape.jpg", "fanart.jpg"] {
+            assert!(!root.join(name).exists(), "合集封面 {name} 应删除");
+        }
+        assert!(root.join("保留.txt").exists(), "不应删除无关文件");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn external_flat_cleanup_preserves_shared_root_and_unrelated_files() {
+        let root = unique_temp_dir("external-source-flat");
+        fs::create_dir_all(root.join("视频-images")).unwrap();
+        let output = root.join("视频.mp4");
+        fs::write(&output, b"media").unwrap();
+        fs::write(root.join("视频.nfo"), b"nfo").unwrap();
+        fs::write(root.join("视频-thumb.jpg"), b"cover").unwrap();
+        fs::write(root.join("视频-images").join("01.jpg"), b"image").unwrap();
+        fs::write(root.join("保留.txt"), b"keep").unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+
+        execute_local_source_cleanup_plan(
+            &db,
+            LocalSourceCleanupPlan::External {
+                log_name: "抖音平铺视频源测试".to_string(),
+                platform_label: "抖音",
+                base_path: root.to_string_lossy().into_owned(),
+                flat_folder: true,
+                remove_base_dir: false,
+                output_paths: vec![output.to_string_lossy().into_owned()],
+                source_url: String::new(),
+                shared_path: false,
+            },
+        )
+        .await;
+
+        assert!(root.exists(), "平铺模式必须保留共享根目录");
+        assert!(root.join("保留.txt").exists(), "平铺模式不得删除无关文件");
+        assert!(!output.exists());
+        assert!(!root.join("视频.nfo").exists());
+        assert!(!root.join("视频-thumb.jpg").exists());
+        assert!(!root.join("视频-images").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -1244,6 +1509,7 @@ mod reset_path_tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn remap_existing_video_dir_to_new_base_is_case_insensitive_on_windows() {
         let remapped = remap_existing_video_dir_to_new_base(
@@ -1318,6 +1584,8 @@ mod reset_path_tests {
             is_charge_video: false,
             charge_can_play: false,
             total_file_size_bytes: None,
+            skip_reason: None,
+            metadata_refresh_pending: false,
         }
     }
 
@@ -1425,7 +1693,10 @@ mod queue_sse_tests {
         let mut buffer = String::new();
 
         loop {
-            let chunk = timeout(Duration::from_secs(3), response.chunk())
+            // 全量测试并行跑时 SSE 推送可能排在其它重负载测试之后，3 秒过紧导致
+            // 偶发「等待 SSE 数据超时」。放宽到 10 秒：没有事件推送时依旧会失败，
+            // 不会掩盖真实缺陷，但不再受调度抖动影响。
+            let chunk = timeout(Duration::from_secs(10), response.chunk())
                 .await
                 .context("等待 SSE 数据超时")??;
             let Some(chunk) = chunk else {
@@ -1722,10 +1993,65 @@ mod queue_sse_tests {
             is_charge_video: Set(false),
             charge_can_play: Set(false),
             total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
         .insert(db)
         .await
         .expect("应能插入测试视频");
+    }
+
+    async fn insert_test_pugv_video(db: &DatabaseConnection, id: i32, title: &str, source_id: i32) {
+        let test_time = chrono::DateTime::from_timestamp(1_640_995_200, 0).unwrap().naive_utc();
+
+        video::ActiveModel {
+            id: Set(id),
+            collection_id: Set(None),
+            favorite_id: Set(None),
+            watch_later_id: Set(None),
+            submission_id: Set(None),
+            source_id: Set(Some(source_id)),
+            source_type: Set(Some(VIDEO_SOURCE_TYPE_PUGV)),
+            upper_id: Set(2000 + i64::from(id)),
+            upper_name: Set("测试讲师".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(None),
+            name: Set(title.to_string()),
+            path: Set(format!("/tmp/pugv-video-{id}")),
+            category: Set(2),
+            bvid: Set(format!("av{}", 1000 + id)),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(test_time),
+            pubtime: Set(test_time),
+            favtime: Set(test_time),
+            download_status: Set(0),
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(Some(true)),
+            created_at: Set("2026-03-28 00:00:00".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(true),
+            cid: Set(None),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
+        }
+        .insert(db)
+        .await
+        .expect("应能插入测试课程视频");
     }
 
     async fn set_test_submission_download_charge_videos(db: &DatabaseConnection, id: i32, enabled: bool) {
@@ -1850,6 +2176,8 @@ mod queue_sse_tests {
             is_charge_video: Set(is_charge_video),
             charge_can_play: Set(false),
             total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
         .insert(db)
         .await
@@ -2073,11 +2401,15 @@ mod queue_sse_tests {
         let response = get_videos(
             Extension(db.clone()),
             Query(VideosRequest {
+                platform: None,
+                youtube: None,
                 collection: None,
                 favorite: None,
                 submission: Some(1),
                 watch_later: None,
                 bangumi: None,
+                pugv: None,
+                manga: None,
                 query: None,
                 page: Some(0),
                 page_size: Some(10),
@@ -2187,6 +2519,46 @@ mod queue_sse_tests {
         assert_eq!(response.videos.len(), 1);
         assert_eq!(response.videos[0].id, 1);
         assert!(!response.videos[0].is_charge_video);
+    }
+
+    #[tokio::test]
+    async fn test_get_videos_filters_by_pugv_source() {
+        let db = create_test_db("videos-filter-pugv-source").await;
+        insert_test_pugv_video(db.as_ref(), 1, "课程课时一", 1).await;
+        insert_test_pugv_video(db.as_ref(), 2, "课程课时二", 1).await;
+        insert_test_pugv_video(db.as_ref(), 3, "另一门课程的课时", 2).await;
+        insert_test_video(db.as_ref(), 4, "普通投稿视频").await;
+
+        let all_response = get_videos(
+            Extension(db.clone()),
+            Query(VideosRequest {
+                page: Some(0),
+                page_size: Some(10),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("不筛选时应返回成功")
+        .into_data();
+        assert_eq!(all_response.total_count, 4, "不筛选时应返回全部视频");
+
+        let response = get_videos(
+            Extension(db.clone()),
+            Query(VideosRequest {
+                pugv: Some(1),
+                page: Some(0),
+                page_size: Some(10),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("按课程源筛选应返回成功")
+        .into_data();
+
+        assert_eq!(response.total_count, 2, "按课程源筛选应只返回该课程的课时");
+        let mut ids: Vec<i32> = response.videos.iter().map(|video| video.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[tokio::test]
@@ -2302,6 +2674,194 @@ mod queue_sse_tests {
     }
 
     #[tokio::test]
+    async fn reset_specific_nfo_marks_metadata_refresh_pending_without_touching_single_page() {
+        let db = create_test_db("metadata-refresh-reset").await;
+        insert_test_submission(db.as_ref(), 1, "测试投稿源").await;
+        insert_test_video(db.as_ref(), 1, "联合投稿视频").await;
+
+        let all_ok: u32 = VideoStatus::from([STATUS_OK; 5]).into();
+        video::Entity::update(video::ActiveModel {
+            id: Set(1),
+            category: Set(2),
+            download_status: Set(all_ok),
+            auto_download: Set(true),
+            ..Default::default()
+        })
+        .exec(db.as_ref())
+        .await
+        .expect("应能更新视频状态");
+
+        page::ActiveModel {
+            id: Set(1),
+            video_id: Set(1),
+            cid: Set(10001),
+            pid: Set(1),
+            name: Set("P1".to_string()),
+            width: Set(Some(1920)),
+            height: Set(Some(1080)),
+            duration: Set(60),
+            path: Set(Some("/tmp/video-1.mp4".to_string())),
+            file_size_bytes: Set(None),
+            video_stream_size_bytes: Set(None),
+            audio_stream_size_bytes: Set(None),
+            image: Set(None),
+            download_status: Set(all_ok),
+            created_at: Set("2026-03-28 00:00:00".to_string()),
+            play_video_streams: Set(None),
+            play_audio_streams: Set(None),
+            play_subtitle_streams: Set(None),
+            play_streams_updated_at: Set(None),
+            danmaku_last_synced_at: Set(None),
+            danmaku_sync_generation: Set(0),
+            danmaku_cid_snapshot: Set(None),
+            danmaku_last_write_count: Set(0),
+            ai_renamed: sea_orm::ActiveValue::NotSet,
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("应能插入分页");
+
+        reset_specific_tasks(
+            Extension(db.clone()),
+            Json(ResetSpecificTasksRequest {
+                task_indexes: Vec::new(),
+                video_task_indexes: vec![VIDEO_STATUS_NFO_INDEX],
+                page_task_indexes: vec![PAGE_STATUS_NFO_INDEX],
+                collection: None,
+                favorite: None,
+                submission: Some(1),
+                watch_later: None,
+                bangumi: None,
+                pugv: None,
+                manga: None,
+                platform: None,
+                youtube: None,
+                query: None,
+                show_failed_only: None,
+                min_height: None,
+                max_height: None,
+                resolution: None,
+                force: Some(true),
+            }),
+        )
+        .await
+        .expect("重置视频信息应成功");
+
+        let video = video::Entity::find_by_id(1)
+            .one(db.as_ref())
+            .await
+            .expect("查询应成功")
+            .expect("视频应存在");
+        assert!(video.metadata_refresh_pending, "重置 NFO 后应标记详情待刷新");
+        assert_eq!(video.single_page, Some(true), "不应通过清空 single_page 来触发刷新");
+        assert_eq!(
+            VideoStatus::from(video.download_status).get(VIDEO_STATUS_NFO_INDEX),
+            0,
+            "视频级 NFO 应回到未开始"
+        );
+
+        let page = page::Entity::find_by_id(1)
+            .one(db.as_ref())
+            .await
+            .expect("查询应成功")
+            .expect("分页应存在");
+        assert_eq!(
+            PageStatus::from(page.download_status).get(PAGE_STATUS_NFO_INDEX),
+            0,
+            "分页 NFO 应回到未开始"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_page_nfo_status_marks_metadata_refresh_pending() {
+        use crate::api::request::{PageStatusUpdate, StatusUpdate};
+
+        let db = create_test_db("metadata-refresh-update-status").await;
+        insert_test_submission(db.as_ref(), 1, "测试投稿源").await;
+        insert_test_video(db.as_ref(), 1, "联合投稿视频").await;
+        insert_test_page_with_file(db.as_ref(), 1, 1, 1).await;
+
+        let all_ok: u32 = VideoStatus::from([STATUS_OK; 5]).into();
+        video::Entity::update(video::ActiveModel {
+            id: Set(1),
+            category: Set(2),
+            download_status: Set(all_ok),
+            auto_download: Set(true),
+            ..Default::default()
+        })
+        .exec(db.as_ref())
+        .await
+        .expect("应能更新视频状态");
+        page::Entity::update(page::ActiveModel {
+            id: Set(1),
+            download_status: Set(all_ok),
+            ..Default::default()
+        })
+        .exec(db.as_ref())
+        .await
+        .expect("应能更新分页状态");
+
+        update_video_status(
+            Path("1".to_string()),
+            Extension(db.clone()),
+            Json(UpdateVideoStatusRequest {
+                video_updates: Vec::new(),
+                page_updates: vec![PageStatusUpdate {
+                    page_id: 1,
+                    updates: vec![StatusUpdate {
+                        status_index: PAGE_STATUS_NFO_INDEX,
+                        status_value: 0,
+                    }],
+                }],
+            }),
+        )
+        .await
+        .expect("更新分页状态应成功");
+
+        let video = video::Entity::find_by_id(1)
+            .one(db.as_ref())
+            .await
+            .expect("查询应成功")
+            .expect("视频应存在");
+        assert!(video.metadata_refresh_pending, "只重置分页 NFO 也应触发详情刷新");
+        assert_eq!(video.single_page, Some(true), "不应改变单P/多P判定");
+        assert_eq!(video.download_status, all_ok, "未改视频级状态时不应重写下载状态");
+    }
+
+    #[tokio::test]
+    async fn force_reset_video_marks_metadata_refresh_pending() {
+        let db = create_test_db("metadata-refresh-force-reset").await;
+        insert_test_submission(db.as_ref(), 1, "测试投稿源").await;
+        insert_test_video(db.as_ref(), 1, "联合投稿视频").await;
+
+        let all_ok: u32 = VideoStatus::from([STATUS_OK; 5]).into();
+        video::Entity::update(video::ActiveModel {
+            id: Set(1),
+            category: Set(2),
+            download_status: Set(all_ok),
+            auto_download: Set(true),
+            ..Default::default()
+        })
+        .exec(db.as_ref())
+        .await
+        .expect("应能更新视频状态");
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("force".to_string(), "true".to_string());
+        reset_video(Path("1".to_string()), Query(params), Extension(db.clone()))
+            .await
+            .expect("强制重置视频应成功");
+
+        let video = video::Entity::find_by_id(1)
+            .one(db.as_ref())
+            .await
+            .expect("查询应成功")
+            .expect("视频应存在");
+        assert!(video.metadata_refresh_pending, "强制重置后应重新拉取详情");
+        assert_eq!(video.single_page, Some(true), "不应改变单P/多P判定");
+    }
+
+    #[tokio::test]
     async fn retry_charge_videos_supports_non_bangumi_sources() {
         for (source_type, video_id, page_id) in [
             ("collection", 5, 5),
@@ -2364,11 +2924,56 @@ mod queue_sse_tests {
             Some("2026-04-14 12:34:56".to_string())
         );
     }
+
+    /// 回归：首轮字幕开关关闭 / 未登录时，字幕位会被写成 STATUS_OK 并永久挡住重试。
+    /// 用户重新打开字幕选项后必须能把该位（以及 video 级完成标记）复位。
+    #[tokio::test]
+    async fn resetting_subtitle_status_unblocks_already_completed_pages() {
+        let db = create_test_db("subtitle-status-reset").await;
+        insert_test_submission(db.as_ref(), 1, "测试投稿源").await;
+        insert_test_video(db.as_ref(), 1, "测试视频").await;
+        insert_retry_charge_test_page(db.as_ref(), 1, 1).await;
+
+        let completed: u32 = VideoStatus::from([STATUS_OK; 5]).into();
+        video::Entity::update(video::ActiveModel {
+            id: Unchanged(1),
+            download_status: Set(completed),
+            ..Default::default()
+        })
+        .exec(db.as_ref())
+        .await
+        .expect("应能把视频标记为已完成");
+        assert!(VideoStatus::from(completed).get_completed());
+
+        let changed = super::reset_page_subtitle_statuses(db.as_ref(), "submission", 1)
+            .await
+            .expect("应能复位字幕状态");
+        assert_eq!(changed, 1);
+
+        let page_model = page::Entity::find_by_id(1).one(db.as_ref()).await.unwrap().unwrap();
+        let page_status = PageStatus::from(page_model.download_status);
+        assert_eq!(page_status.get(PAGE_STATUS_SUBTITLE_INDEX), 0);
+        assert!(page_status.should_run()[PAGE_STATUS_SUBTITLE_INDEX]);
+        assert!(!page_status.get_completed(), "分页应重新进入未完成状态");
+
+        let video_model = video::Entity::find_by_id(1).one(db.as_ref()).await.unwrap().unwrap();
+        let video_status = VideoStatus::from(video_model.download_status);
+        assert_eq!(video_status.get(VIDEO_STATUS_PAGE_DOWNLOAD_INDEX), 0);
+        assert!(!video_status.get_completed(), "视频应重新进入扫描队列");
+
+        // 幂等：已经待跑的分页不会被重复计数
+        assert_eq!(
+            super::reset_page_subtitle_statuses(db.as_ref(), "submission", 1)
+                .await
+                .unwrap(),
+            0
+        );
+    }
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(get_video_sources, get_videos, get_video, get_video_local_cover, refresh_video_danmaku, refresh_page_danmaku, reset_video, reset_all_videos, reset_specific_tasks, update_video_status, add_video_source, update_video_source_enabled, update_video_source_scan_deleted, update_video_source_scan_deleted_once, retry_charge_videos_for_source, reset_video_source_path, delete_video_source, reload_config, get_config, update_config, preview_filename_templates, get_bangumi_seasons, search_bilibili, get_user_favorites, get_user_collections, get_user_followings, get_subscribed_collections, get_submission_videos, get_logs, get_queue_status, cancel_queue_task, proxy_image, get_config_item, get_config_history, get_config_migration_status, migrate_config_schema, validate_config, get_hot_reload_status, check_initial_setup, setup_auth_token, update_credential, test_credential_refresh, generate_qr_code, poll_qr_status, get_current_user, clear_credential, pause_scanning_endpoint, resume_scanning_endpoint, get_task_control_status, get_video_play_info, proxy_video_stream, validate_favorite, get_user_favorites_by_uid, get_latest_ingests, get_recent_ingests, test_notification_handler, get_notification_config, update_notification_config, get_notification_status, test_risk_control_handler, get_beta_image_update_status),
+    paths(get_video_sources, get_videos, get_video, get_video_local_cover, get_video_local_image, refresh_video_danmaku, refresh_page_danmaku, reset_video, reset_all_videos, reset_specific_tasks, update_video_status, add_video_source, update_video_source_enabled, update_video_source_scan_deleted, update_video_source_scan_deleted_once, retry_charge_videos_for_source, reset_video_source_path, delete_video_source, reload_config, get_config, update_config, preview_filename_templates, get_bangumi_seasons, get_pugv_up_courses, get_manga_comic, get_manga_search, get_manga_chapter, get_manga_page, search_bilibili, get_user_favorites, get_user_collections, get_user_followings, get_subscribed_collections, get_submission_videos, get_logs, get_downloads_progress, get_queue_status, cancel_queue_task, proxy_image, get_config_item, get_config_history, get_config_migration_status, migrate_config_schema, validate_config, get_hot_reload_status, check_initial_setup, setup_auth_token, update_credential, test_credential_refresh, generate_qr_code, poll_qr_status, get_current_user, clear_credential, pause_scanning_endpoint, resume_scanning_endpoint, get_task_control_status, get_video_play_info, proxy_video_stream, validate_favorite, get_user_favorites_by_uid, get_latest_ingests, get_recent_ingests, test_notification_handler, get_notification_config, update_notification_config, get_notification_status, test_risk_control_handler, get_beta_image_update_status),
     modifiers(&OpenAPIAuth),
     security(
         ("Token" = []),
@@ -2748,88 +3353,110 @@ pub async fn get_video_sources(
 
     // 确保bangumi_sources是一个数组，即使为空
     // 由于tuple最多支持12个元素，使用全模型查询方式
-    let bangumi_sources: Vec<VideoSource> = video_source::Entity::find()
-        .filter(video_source::Column::Type.eq(1))
-        .all(db.as_ref())
-        .await?
-        .into_iter()
-        .map(|model| {
-            let selected_seasons =
-                model
-                    .selected_seasons
+    // 番剧（type=1）、课程（type=2）与漫画（type=3）共用 video_source 表，一起取出后按类型分组
+    let (bangumi_sources, pugv_sources, manga_sources): (Vec<VideoSource>, Vec<VideoSource>, Vec<VideoSource>) =
+        video_source::Entity::find()
+            .filter(video_source::Column::Type.is_in([1, 2, 3]))
+            .all(db.as_ref())
+            .await?
+            .into_iter()
+            .map(|model| {
+                let __source_type = model.r#type;
+                let selected_seasons =
+                    model
+                        .selected_seasons
+                        .as_ref()
+                        .and_then(|json| match serde_json::from_str::<Vec<String>>(json) {
+                            Ok(seasons) if !seasons.is_empty() => Some(seasons),
+                            Ok(_) => None,
+                            Err(err) => {
+                                warn!(
+                                    "Failed to parse selected_seasons for bangumi source {}: {}",
+                                    model.id, err
+                                );
+                                None
+                            }
+                        });
+                let keyword_filters = model
+                    .keyword_filters
                     .as_ref()
-                    .and_then(|json| match serde_json::from_str::<Vec<String>>(json) {
-                        Ok(seasons) if !seasons.is_empty() => Some(seasons),
-                        Ok(_) => None,
-                        Err(err) => {
-                            warn!(
-                                "Failed to parse selected_seasons for bangumi source {}: {}",
-                                model.id, err
-                            );
-                            None
-                        }
-                    });
-            let keyword_filters = model
-                .keyword_filters
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
-            let blacklist_keywords = model
-                .blacklist_keywords
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
-            let whitelist_keywords = model
-                .whitelist_keywords
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
+                    .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
+                let blacklist_keywords = model
+                    .blacklist_keywords
+                    .as_ref()
+                    .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
+                let whitelist_keywords = model
+                    .whitelist_keywords
+                    .as_ref()
+                    .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
 
-            VideoSource {
-                id: model.id,
-                name: model.name,
-                enabled: model.enabled,
-                path: model.path,
-                latest_row_at: normalize_video_source_latest_row_at(&model.latest_row_at),
-                scan_deleted_videos: model.scan_deleted_videos,
-                scan_deleted_videos_once: model.scan_deleted_videos_once,
-                filter_option: model.filter_option.and_then(|value| serde_json::from_value(value).ok()),
-                f_id: None,
-                s_id: None,
-                m_id: None,
-                collection_type: None,
-                collection_aggregate_enabled: false,
-                collection_aggregate_season_number: None,
-                upper_id: None,
-                season_id: model.season_id,
-                media_id: model.media_id,
-                selected_seasons,
-                blacklist_keywords,
-                whitelist_keywords,
-                case_sensitive: model.keyword_case_sensitive,
-                min_duration_seconds: model.min_duration_seconds,
-                max_duration_seconds: model.max_duration_seconds,
-                published_after: model.published_after,
-                published_before: model.published_before,
-                keyword_filters,
-                keyword_filter_mode: model.keyword_filter_mode,
-                audio_only: model.audio_only,
-                audio_only_m4a_only: model.audio_only_m4a_only,
-                flat_folder: model.flat_folder,
-                split_chapters_after_download: model.split_chapters_after_download,
-                download_charge_videos: model.download_charge_videos,
-                download_danmaku: model.download_danmaku,
-                download_subtitle: model.download_subtitle,
-                download_ai_subtitle: model.download_ai_subtitle,
-                ai_subtitle_language: model.ai_subtitle_language,
-                ai_rename: model.ai_rename,
-                ai_rename_video_prompt: model.ai_rename_video_prompt,
-                ai_rename_audio_prompt: model.ai_rename_audio_prompt,
-                ai_rename_enable_multi_page: model.ai_rename_enable_multi_page,
-                ai_rename_enable_collection: model.ai_rename_enable_collection,
-                ai_rename_enable_bangumi: model.ai_rename_enable_bangumi,
-                ai_rename_rename_parent_dir: model.ai_rename_rename_parent_dir,
-                use_dynamic_api: None,
-            }
-        })
-        .collect();
+                (
+                    VideoSource {
+                        id: model.id,
+                        name: model.name,
+                        enabled: model.enabled,
+                        path: model.path,
+                        latest_row_at: normalize_video_source_latest_row_at(&model.latest_row_at),
+                        scan_deleted_videos: model.scan_deleted_videos,
+                        scan_deleted_videos_once: model.scan_deleted_videos_once,
+                        filter_option: model.filter_option.and_then(|value| serde_json::from_value(value).ok()),
+                        f_id: None,
+                        s_id: None,
+                        m_id: None,
+                        collection_type: None,
+                        collection_aggregate_enabled: false,
+                        collection_aggregate_season_number: None,
+                        upper_id: None,
+                        season_id: model.season_id,
+                        media_id: model.media_id,
+                        selected_seasons,
+                        blacklist_keywords,
+                        whitelist_keywords,
+                        case_sensitive: model.keyword_case_sensitive,
+                        min_duration_seconds: model.min_duration_seconds,
+                        max_duration_seconds: model.max_duration_seconds,
+                        published_after: model.published_after,
+                        published_before: model.published_before,
+                        keyword_filters,
+                        keyword_filter_mode: model.keyword_filter_mode,
+                        audio_only: model.audio_only,
+                        audio_only_m4a_only: model.audio_only_m4a_only,
+                        flat_folder: model.flat_folder,
+                        split_chapters_after_download: model.split_chapters_after_download,
+                        download_charge_videos: model.download_charge_videos,
+                        download_danmaku: model.download_danmaku,
+                        download_subtitle: model.download_subtitle,
+                        download_ai_subtitle: model.download_ai_subtitle,
+                        ai_subtitle_language: model.ai_subtitle_language,
+                        ai_rename: model.ai_rename,
+                        ai_rename_video_prompt: model.ai_rename_video_prompt,
+                        ai_rename_audio_prompt: model.ai_rename_audio_prompt,
+                        ai_rename_enable_multi_page: model.ai_rename_enable_multi_page,
+                        ai_rename_enable_collection: model.ai_rename_enable_collection,
+                        ai_rename_enable_bangumi: model.ai_rename_enable_bangumi,
+                        ai_rename_rename_parent_dir: model.ai_rename_rename_parent_dir,
+                        use_dynamic_api: None,
+                    },
+                    __source_type,
+                )
+            })
+            .collect::<Vec<(VideoSource, i32)>>()
+            .into_iter()
+            .fold(
+                (
+                    Vec::<VideoSource>::new(),
+                    Vec::<VideoSource>::new(),
+                    Vec::<VideoSource>::new(),
+                ),
+                |(mut bangumi, mut pugv, mut manga), (source, source_type)| {
+                    match source_type {
+                        2 => pugv.push(source),
+                        3 => manga.push(source),
+                        _ => bangumi.push(source),
+                    }
+                    (bangumi, pugv, manga)
+                },
+            );
 
     // 返回响应，确保每个分类都是一个数组
     Ok(ApiResponse::ok(VideoSourcesResponse {
@@ -2838,6 +3465,8 @@ pub async fn get_video_sources(
         submission: submission_sources,
         watch_later: watch_later_sources,
         bangumi: bangumi_sources,
+        pugv: pugv_sources,
+        manga: manga_sources,
     }))
 }
 
@@ -2932,6 +3561,11 @@ pub async fn get_videos(
     Extension(db): Extension<Arc<DatabaseConnection>>,
     Query(params): Query<VideosRequest>,
 ) -> Result<ApiResponse<VideosResponse>, ApiError> {
+    if matches!(params.platform.as_deref(), Some("youtube" | "douyin" | "tiktok")) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::get_unified_youtube_videos(db.as_ref(), &params).await?,
+        ));
+    }
     let mut query = video::Entity::find();
     let (min_height, max_height) = resolve_height_filters(&params);
 
@@ -2941,9 +3575,21 @@ pub async fn get_videos(
         query = query.filter(video::Column::Deleted.eq(0));
     }
 
-    // 直接检查是否存在bangumi参数，单独处理
+    // 直接检查是否存在bangumi / pugv参数，单独处理
     if let Some(id) = params.bangumi {
         query = query.filter(video::Column::SourceId.eq(id).and(video::Column::SourceType.eq(1)));
+    } else if let Some(id) = params.pugv {
+        query = query.filter(
+            video::Column::SourceId
+                .eq(id)
+                .and(video::Column::SourceType.eq(VIDEO_SOURCE_TYPE_PUGV)),
+        );
+    } else if let Some(id) = params.manga {
+        query = query.filter(
+            video::Column::SourceId
+                .eq(id)
+                .and(video::Column::SourceType.eq(VIDEO_SOURCE_TYPE_MANGA)),
+        );
     } else {
         // 处理其他常规类型
         for (field, column) in [
@@ -3142,6 +3788,17 @@ pub async fn get_videos(
                     .await?
             };
 
+            // 查询视频级跳过原因（未达最低下载标准等），SeaORM 元组最多 12 列，单独按 ID 批量查询
+            let skip_reason_map: std::collections::HashMap<i32, Option<String>> = video::Entity::find()
+                .filter(video::Column::Id.is_in(raw_videos.iter().map(|(id, ..)| *id)))
+                .select_only()
+                .columns([video::Column::Id, video::Column::SkipReason])
+                .into_tuple::<(i32, Option<String>)>()
+                .all(db.as_ref())
+                .await?
+                .into_iter()
+                .collect();
+
             // 转换为VideoInfo并填充番剧标题
             let mut videos: Vec<VideoInfo> = raw_videos
                 .iter()
@@ -3160,7 +3817,7 @@ pub async fn get_videos(
                         _season_id,
                         _source_type,
                     )| {
-                        VideoInfo::from((
+                        let mut info = VideoInfo::from((
                             *id,
                             bvid.clone(),
                             name.clone(),
@@ -3171,7 +3828,9 @@ pub async fn get_videos(
                             cover.clone(),
                             *valid,
                             *is_charge_video,
-                        ))
+                        ));
+                        info.skip_reason = skip_reason_map.get(id).and_then(|v| v.clone());
+                        info
                     },
                 )
                 .collect();
@@ -3446,16 +4105,28 @@ async fn build_queue_status_sse_event(last_snapshot: &mut String) -> Option<Even
     }
 }
 
-fn build_video_source_tag(
+struct VideoSourceTagInput<'a> {
     source_id: i32,
-    source_type: &str,
-    source_type_label: &str,
+    source_type: &'a str,
+    source_type_label: &'a str,
     source_name: String,
     split_chapters_after_download: bool,
     audio_only: bool,
     audio_only_m4a_only: bool,
     flat_folder: bool,
-) -> VideoSourceTag {
+}
+
+fn build_video_source_tag(p: VideoSourceTagInput<'_>) -> VideoSourceTag {
+    let VideoSourceTagInput {
+        source_id,
+        source_type,
+        source_type_label,
+        source_name,
+        split_chapters_after_download,
+        audio_only,
+        audio_only_m4a_only,
+        flat_folder,
+    } = p;
     VideoSourceTag {
         source_id,
         source_type: source_type.to_string(),
@@ -3465,11 +4136,40 @@ fn build_video_source_tag(
         audio_only,
         audio_only_m4a_only,
         flat_folder,
+        generate_image_post_video: true,
     }
 }
 
 async fn resolve_video_source_tag(db: &DatabaseConnection, video: &video::Model) -> Result<Option<VideoSourceTag>> {
-    if video.source_type == Some(1) {
+    // 漫画：一话 = 一个 video，前端靠这个标签走「网页阅读器」而不是播放器
+    if bili_sync_entity::is_manga_source_type(video.source_type) {
+        if let Some(source_id) = video.source_id {
+            let source = video_source::Entity::find_by_id(source_id).one(db).await?;
+            let (source_name, split_chapters_after_download, audio_only, audio_only_m4a_only, flat_folder) = source
+                .map(|source| {
+                    (
+                        source.name,
+                        source.split_chapters_after_download,
+                        source.audio_only,
+                        source.audio_only_m4a_only,
+                        source.flat_folder,
+                    )
+                })
+                .unwrap_or_else(|| (format!("已删除漫画源 #{}", source_id), false, false, false, false));
+            return Ok(Some(build_video_source_tag(VideoSourceTagInput {
+                source_id,
+                source_type: "manga",
+                source_type_label: "漫画",
+                source_name,
+                split_chapters_after_download,
+                audio_only,
+                audio_only_m4a_only,
+                flat_folder,
+            })));
+        }
+    }
+
+    if bili_sync_entity::is_episode_source_type(video.source_type) {
         if let Some(source_id) = video.source_id {
             let source = video_source::Entity::find_by_id(source_id).one(db).await?;
             let (source_name, split_chapters_after_download, audio_only, audio_only_m4a_only, flat_folder) = source
@@ -3483,16 +4183,16 @@ async fn resolve_video_source_tag(db: &DatabaseConnection, video: &video::Model)
                     )
                 })
                 .unwrap_or_else(|| (format!("已删除番剧源 #{}", source_id), false, false, false, false));
-            return Ok(Some(build_video_source_tag(
+            return Ok(Some(build_video_source_tag(VideoSourceTagInput {
                 source_id,
-                "bangumi",
-                "番剧",
+                source_type: "bangumi",
+                source_type_label: "番剧",
                 source_name,
                 split_chapters_after_download,
                 audio_only,
                 audio_only_m4a_only,
                 flat_folder,
-            )));
+            })));
         }
     }
 
@@ -3509,16 +4209,16 @@ async fn resolve_video_source_tag(db: &DatabaseConnection, video: &video::Model)
                 )
             })
             .unwrap_or_else(|| (format!("已删除合集源 #{}", source_id), false, false, false, false));
-        return Ok(Some(build_video_source_tag(
+        return Ok(Some(build_video_source_tag(VideoSourceTagInput {
             source_id,
-            "collection",
-            "合集 / 列表",
+            source_type: "collection",
+            source_type_label: "合集 / 列表",
             source_name,
             split_chapters_after_download,
             audio_only,
             audio_only_m4a_only,
             flat_folder,
-        )));
+        })));
     }
 
     if let Some(source_id) = video.favorite_id {
@@ -3534,16 +4234,16 @@ async fn resolve_video_source_tag(db: &DatabaseConnection, video: &video::Model)
                 )
             })
             .unwrap_or_else(|| (format!("已删除收藏夹源 #{}", source_id), false, false, false, false));
-        return Ok(Some(build_video_source_tag(
+        return Ok(Some(build_video_source_tag(VideoSourceTagInput {
             source_id,
-            "favorite",
-            "收藏夹",
+            source_type: "favorite",
+            source_type_label: "收藏夹",
             source_name,
             split_chapters_after_download,
             audio_only,
             audio_only_m4a_only,
             flat_folder,
-        )));
+        })));
     }
 
     if let Some(source_id) = video.submission_id {
@@ -3559,16 +4259,16 @@ async fn resolve_video_source_tag(db: &DatabaseConnection, video: &video::Model)
                 )
             })
             .unwrap_or_else(|| (format!("已删除投稿源 #{}", source_id), false, false, false, false));
-        return Ok(Some(build_video_source_tag(
+        return Ok(Some(build_video_source_tag(VideoSourceTagInput {
             source_id,
-            "submission",
-            "UP主投稿",
+            source_type: "submission",
+            source_type_label: "UP主投稿",
             source_name,
             split_chapters_after_download,
             audio_only,
             audio_only_m4a_only,
             flat_folder,
-        )));
+        })));
     }
 
     if let Some(source_id) = video.watch_later_id {
@@ -3584,16 +4284,16 @@ async fn resolve_video_source_tag(db: &DatabaseConnection, video: &video::Model)
                 )
             })
             .unwrap_or_else(|| (format!("已删除稍后再看源 #{}", source_id), false, false, false, false));
-        return Ok(Some(build_video_source_tag(
+        return Ok(Some(build_video_source_tag(VideoSourceTagInput {
             source_id,
-            "watch_later",
-            "稍后再看",
+            source_type: "watch_later",
+            source_type_label: "稍后再看",
             source_name,
             split_chapters_after_download,
             audio_only,
             audio_only_m4a_only,
             flat_folder,
-        )));
+        })));
     }
 
     Ok(None)
@@ -3624,9 +4324,17 @@ async fn video_has_generated_chapter_pages(db: &DatabaseConnection, video_id: i3
     )
 )]
 pub async fn get_video(
-    Path(id): Path<i32>,
+    Path(resource_id): Path<String>,
     Extension(db): Extension<Arc<DatabaseConnection>>,
 ) -> Result<ApiResponse<VideoResponse>, ApiError> {
+    if let Some(id) = crate::youtube::unified_youtube_id(&resource_id) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::get_unified_youtube_video(db.as_ref(), id).await?,
+        ));
+    }
+    let id = resource_id
+        .parse::<i32>()
+        .map_err(|_| crate::api::error::InnerApiError::BadRequest("无效的视频ID".to_string()))?;
     let Some(raw_video) = video::Entity::find_by_id(id).one(db.as_ref()).await? else {
         return Err(InnerApiError::NotFound(id).into());
     };
@@ -3660,6 +4368,9 @@ pub async fn get_video(
             }
         }
     }
+    // 填充未达最低下载标准等主动跳过原因（B站视频）
+    video_info.skip_reason = raw_video.skip_reason.clone();
+
     let mut source = resolve_video_source_tag(db.as_ref(), &raw_video).await?;
     if let Some(source_tag) = source.as_mut() {
         if !source_tag.split_chapters_after_download && video_has_generated_chapter_pages(db.as_ref(), id).await? {
@@ -3808,7 +4519,7 @@ pub async fn refresh_page_danmaku(
     )
 )]
 pub async fn reset_video(
-    Path(id): Path<i32>,
+    Path(resource_id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     Extension(db): Extension<Arc<DatabaseConnection>>,
 ) -> Result<ApiResponse<ResetVideoResponse>, ApiError> {
@@ -3817,6 +4528,14 @@ pub async fn reset_video(
         .get("force")
         .and_then(|v| v.parse::<bool>().ok())
         .unwrap_or(false);
+    if let Some(id) = crate::youtube::unified_youtube_id(&resource_id) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::reset_unified_youtube_video(db.as_ref(), id, force_reset).await?,
+        ));
+    }
+    let id = resource_id
+        .parse::<i32>()
+        .map_err(|_| crate::api::error::InnerApiError::BadRequest("无效的视频ID".to_string()))?;
 
     // 获取视频和分页信息
     let (video_info, pages_info) = tokio::try_join!(
@@ -3854,6 +4573,9 @@ pub async fn reset_video(
     };
 
     let mut video_info = VideoInfo::from(video_info);
+    let page_nfo_pending = pages_info
+        .iter()
+        .any(|(_, _, _, status)| PageStatus::from(*status).get(PAGE_STATUS_NFO_INDEX) == 0);
     let resetted_pages_info = pages_info
         .into_iter()
         .filter_map(|(page_id, pid, name, download_status)| {
@@ -3883,6 +4605,14 @@ pub async fn reset_video(
         video_resetted = true;
     }
 
+    // 重置 NFO 时，数据库里的 staff_info 可能已经落后于 B 站最新联合投稿名单。
+    // 标记为待刷新，让下一轮扫描重新拉取详情后再生成 NFO。
+    let needs_metadata_refresh =
+        video_info.category == 2 && (video_status.get(VIDEO_STATUS_NFO_INDEX) == 0 || page_nfo_pending);
+    if needs_metadata_refresh {
+        video_resetted = true;
+    }
+
     if video_resetted {
         video_info.download_status = video_status.into();
     }
@@ -3893,14 +4623,17 @@ pub async fn reset_video(
         let txn = crate::database::begin_traced_transaction(&db, "api.handler.reset_video_status_by_id").await?;
 
         if video_resetted {
-            video::Entity::update(video::ActiveModel {
+            let mut video_active_model = video::ActiveModel {
                 id: Unchanged(id),
                 download_status: Set(VideoStatus::from(video_info.download_status).into()),
                 valid: Set(true),
                 ..Default::default()
-            })
-            .exec(&txn)
-            .await?;
+            };
+            if needs_metadata_refresh {
+                video_active_model.metadata_refresh_pending = Set(true);
+                video_active_model.auto_download = Set(true);
+            }
+            video::Entity::update(video_active_model).exec(&txn).await?;
         }
 
         if !resetted_pages_info.is_empty() {
@@ -3963,6 +4696,11 @@ pub async fn reset_all_videos(
     Extension(db): Extension<Arc<DatabaseConnection>>,
     Query(params): Query<crate::api::request::VideosRequest>,
 ) -> Result<ApiResponse<ResetAllVideosResponse>, ApiError> {
+    if matches!(params.platform.as_deref(), Some("youtube" | "douyin" | "tiktok")) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::reset_all_unified_youtube_videos(db.as_ref(), &params).await?,
+        ));
+    }
     use std::collections::HashSet;
 
     // 构建查询条件，与get_videos保持一致（但不使用分页）
@@ -3975,9 +4713,21 @@ pub async fn reset_all_videos(
         video_query = video_query.filter(video::Column::Deleted.eq(0));
     }
 
-    // 直接检查是否存在bangumi参数，单独处理
+    // 直接检查是否存在bangumi / pugv参数，单独处理
     if let Some(id) = params.bangumi {
         video_query = video_query.filter(video::Column::SourceId.eq(id).and(video::Column::SourceType.eq(1)));
+    } else if let Some(id) = params.pugv {
+        video_query = video_query.filter(
+            video::Column::SourceId
+                .eq(id)
+                .and(video::Column::SourceType.eq(VIDEO_SOURCE_TYPE_PUGV)),
+        );
+    } else if let Some(id) = params.manga {
+        video_query = video_query.filter(
+            video::Column::SourceId
+                .eq(id)
+                .and(video::Column::SourceType.eq(VIDEO_SOURCE_TYPE_MANGA)),
+        );
     } else {
         // 处理其他常规类型
         for (field, column) in [
@@ -4100,6 +4850,12 @@ pub async fn reset_all_videos(
     // 获取force参数，默认为false
     let force_reset = params.force.unwrap_or(false);
 
+    let page_nfo_pending_video_ids: HashSet<i32> = all_pages
+        .iter()
+        .filter(|(_, _, _, status, _)| PageStatus::from(*status).get(PAGE_STATUS_NFO_INDEX) == 0)
+        .map(|(_, _, _, _, video_id)| *video_id)
+        .collect();
+
     // 处理页面重置
     let resetted_pages_info = all_pages
         .into_iter()
@@ -4142,9 +4898,15 @@ pub async fn reset_all_videos(
                 video_status.set(4, 0); // 将"分P下载"重置为 0
                 video_resetted = true;
             }
-            if video_resetted {
-                video_info.download_status = video_status.into();
-                Some(video_info)
+            let needs_metadata_refresh = video_info.category == 2
+                && (video_status.get(VIDEO_STATUS_NFO_INDEX) == 0
+                    || page_nfo_pending_video_ids.contains(&video_info.id));
+
+            if video_resetted || needs_metadata_refresh {
+                if video_resetted {
+                    video_info.download_status = video_status.into();
+                }
+                Some((video_info, needs_metadata_refresh))
             } else {
                 None
             }
@@ -4158,16 +4920,18 @@ pub async fn reset_all_videos(
 
         // 批量更新视频状态 + 开启自动下载
         if !resetted_videos_info.is_empty() {
-            for video in &resetted_videos_info {
-                video::Entity::update(video::ActiveModel {
+            for (video, needs_metadata_refresh) in &resetted_videos_info {
+                let mut video_active_model = video::ActiveModel {
                     id: sea_orm::ActiveValue::Unchanged(video.id),
                     download_status: sea_orm::Set(VideoStatus::from(video.download_status).into()),
                     auto_download: sea_orm::Set(true),
                     valid: sea_orm::Set(true),
                     ..Default::default()
-                })
-                .exec(&txn)
-                .await?;
+                };
+                if *needs_metadata_refresh {
+                    video_active_model.metadata_refresh_pending = sea_orm::Set(true);
+                }
+                video::Entity::update(video_active_model).exec(&txn).await?;
             }
         }
 
@@ -4189,7 +4953,7 @@ pub async fn reset_all_videos(
 
         // 开启这些视频的自动下载，避免被过滤（与 scan 流程对齐）
         if !resetted_videos_info.is_empty() {
-            for video in &resetted_videos_info {
+            for (video, _) in &resetted_videos_info {
                 video::Entity::update(video::ActiveModel {
                     id: sea_orm::ActiveValue::Unchanged(video.id),
                     auto_download: sea_orm::Set(true),
@@ -4201,12 +4965,7 @@ pub async fn reset_all_videos(
         }
     }
 
-    // 触发立即扫描（缩短等待）
-    crate::task::resume_scanning();
-    // 触发立即扫描（缩短等待）
-    if resetted {
-        crate::task::resume_scanning();
-    }
+    // 重置只更新状态，等下一轮扫描任务处理，不唤醒扫描循环
     Ok(ApiResponse::ok(ResetAllVideosResponse {
         resetted,
         resetted_videos_count: resetted_videos_info.len(),
@@ -4227,6 +4986,11 @@ pub async fn reset_specific_tasks(
     Extension(db): Extension<Arc<DatabaseConnection>>,
     axum::Json(request): axum::Json<crate::api::request::ResetSpecificTasksRequest>,
 ) -> Result<ApiResponse<ResetAllVideosResponse>, ApiError> {
+    if matches!(request.platform.as_deref(), Some("youtube" | "douyin" | "tiktok")) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::reset_specific_unified_youtube_tasks(db.as_ref(), &request).await?,
+        ));
+    }
     use std::collections::HashSet;
 
     let mut video_task_indexes = if request.video_task_indexes.is_empty() {
@@ -4404,6 +5168,13 @@ pub async fn reset_specific_tasks(
         .await?;
 
     let force_reset = request.force.unwrap_or(false);
+    let nfo_targeted =
+        video_task_indexes.contains(&VIDEO_STATUS_NFO_INDEX) || page_task_indexes.contains(&PAGE_STATUS_NFO_INDEX);
+    let page_nfo_pending_video_ids: HashSet<i32> = all_pages
+        .iter()
+        .filter(|(_, _, _, status, _)| PageStatus::from(*status).get(PAGE_STATUS_NFO_INDEX) == 0)
+        .map(|(_, _, _, _, video_id)| *video_id)
+        .collect();
 
     // 处理页面重置 - 强制重置指定任务（不管当前状态）
     let resetted_pages_info = all_pages
@@ -4493,9 +5264,16 @@ pub async fn reset_specific_tasks(
                 video_resetted = true;
             }
 
-            if video_resetted {
-                video_info.download_status = video_status.into();
-                Some(video_info)
+            let needs_metadata_refresh = video_info.category == 2
+                && nfo_targeted
+                && (video_status.get(VIDEO_STATUS_NFO_INDEX) == 0
+                    || page_nfo_pending_video_ids.contains(&video_info.id));
+
+            if video_resetted || needs_metadata_refresh {
+                if video_resetted {
+                    video_info.download_status = video_status.into();
+                }
+                Some((video_info, needs_metadata_refresh))
             } else {
                 None
             }
@@ -4509,15 +5287,18 @@ pub async fn reset_specific_tasks(
 
         // 批量更新视频状态
         if !resetted_videos_info.is_empty() {
-            for video in &resetted_videos_info {
-                video::Entity::update(video::ActiveModel {
+            for (video, needs_metadata_refresh) in &resetted_videos_info {
+                let mut video_active_model = video::ActiveModel {
                     id: sea_orm::ActiveValue::Unchanged(video.id),
                     download_status: sea_orm::Set(VideoStatus::from(video.download_status).into()),
                     valid: sea_orm::Set(true),
                     ..Default::default()
-                })
-                .exec(&txn)
-                .await?;
+                };
+                if *needs_metadata_refresh {
+                    video_active_model.metadata_refresh_pending = sea_orm::Set(true);
+                    video_active_model.auto_download = sea_orm::Set(true);
+                }
+                video::Entity::update(video_active_model).exec(&txn).await?;
             }
         }
 
@@ -4705,10 +5486,18 @@ pub async fn test_risk_control_handler() -> Result<ApiResponse<crate::api::respo
     )
 )]
 pub async fn update_video_status(
-    Path(id): Path<i32>,
+    Path(resource_id): Path<String>,
     Extension(db): Extension<Arc<DatabaseConnection>>,
     axum::Json(request): axum::Json<UpdateVideoStatusRequest>,
 ) -> Result<ApiResponse<UpdateVideoStatusResponse>, ApiError> {
+    if let Some(id) = crate::youtube::unified_youtube_id(&resource_id) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::update_unified_youtube_status(db.as_ref(), id, &request).await?,
+        ));
+    }
+    let id = resource_id
+        .parse::<i32>()
+        .map_err(|_| crate::api::error::InnerApiError::BadRequest("无效的视频ID".to_string()))?;
     let (video_info, pages_info) = tokio::try_join!(
         video::Entity::find_by_id(id)
             .select_only()
@@ -4752,6 +5541,7 @@ pub async fn update_video_status(
             video_status.set(update.status_index, update.status_value);
         }
     }
+    let video_nfo_pending = video_status.get(VIDEO_STATUS_NFO_INDEX) == 0;
     video_info.download_status = video_status.into();
 
     let mut pages_info: Vec<PageInfo> = pages_info.into_iter().map(PageInfo::from).collect();
@@ -4778,20 +5568,29 @@ pub async fn update_video_status(
 
     let has_video_updates = !request.video_updates.is_empty();
     let has_page_updates = !updated_pages_info.is_empty();
+    let needs_metadata_refresh = video_info.category == 2
+        && (video_nfo_pending
+            || updated_pages_info
+                .iter()
+                .any(|page| PageStatus::from(page.download_status).get(PAGE_STATUS_NFO_INDEX) == 0));
 
     if has_video_updates || has_page_updates {
         let txn = crate::database::begin_traced_transaction(&db, "api.handler.update_video_status").await?;
 
-        if has_video_updates {
-            video::Entity::update(video::ActiveModel {
+        if has_video_updates || needs_metadata_refresh {
+            let mut video_active_model = video::ActiveModel {
                 id: sea_orm::ActiveValue::Unchanged(video_info.id),
-                download_status: sea_orm::Set(VideoStatus::from(video_info.download_status).into()),
                 auto_download: sea_orm::Set(true),
                 valid: sea_orm::Set(true),
                 ..Default::default()
-            })
-            .exec(&txn)
-            .await?;
+            };
+            if has_video_updates {
+                video_active_model.download_status = sea_orm::Set(VideoStatus::from(video_info.download_status).into());
+            }
+            if needs_metadata_refresh {
+                video_active_model.metadata_refresh_pending = sea_orm::Set(true);
+            }
+            video::Entity::update(video_active_model).exec(&txn).await?;
         }
 
         if has_page_updates {
@@ -5636,6 +6435,151 @@ pub async fn add_video_source_internal(
                 }
             }
         }
+        "pugv" => {
+            // 课程（pugv / cheese）以 season_id 唯一标识，
+            // 链接形如 https://www.bilibili.com/cheese/play/ss713799843
+            if params.source_id.is_empty() {
+                return Err(anyhow!("课程标识不能为空，请提供课程的 season_id（课程链接中 ss 后面的数字）").into());
+            }
+
+            let existing = video_source::Entity::find()
+                .filter(video_source::Column::Type.eq(2))
+                .filter(video_source::Column::SeasonId.eq(&params.source_id))
+                .one(&txn)
+                .await?;
+
+            if let Some(existing) = existing {
+                return Ok(AddVideoSourceResponse {
+                    success: false,
+                    source_id: existing.id,
+                    source_type: "pugv".to_string(),
+                    message: format!("该课程已存在：{}", existing.name),
+                });
+            }
+
+            let keyword_filters_json = params
+                .keyword_filters
+                .as_ref()
+                .filter(|kf| !kf.is_empty())
+                .map(|kf| serde_json::to_string(kf).unwrap_or_default());
+            let keyword_filter_mode = params.keyword_filter_mode.clone();
+            let now = crate::utils::time_format::now_standard_string();
+
+            let pugv = video_source::ActiveModel {
+                id: sea_orm::ActiveValue::NotSet,
+                name: sea_orm::Set(params.name.clone()),
+                path: sea_orm::Set(params.path.clone()),
+                r#type: sea_orm::Set(2), // 2 表示课程类型
+                latest_row_at: sea_orm::Set(now.clone()),
+                created_at: sea_orm::Set(now),
+                season_id: sea_orm::Set(Some(params.source_id.clone())),
+                ep_id: sea_orm::Set(params.ep_id.clone()),
+                scan_deleted_videos: sea_orm::Set(false),
+                scan_deleted_videos_once: sea_orm::Set(false),
+                filter_option: sea_orm::Set(source_filter_option.clone()),
+                keyword_filters: sea_orm::Set(keyword_filters_json),
+                keyword_filter_mode: sea_orm::Set(keyword_filter_mode),
+                audio_only: sea_orm::Set(params.audio_only.unwrap_or(false)),
+                split_chapters_after_download: sea_orm::Set(params.split_chapters_after_download.unwrap_or(false)),
+                download_charge_videos: sea_orm::Set(params.download_charge_videos.unwrap_or(true)),
+                download_danmaku: sea_orm::Set(params.download_danmaku.unwrap_or(true)),
+                download_subtitle: sea_orm::Set(params.download_subtitle.unwrap_or(true)),
+                download_ai_subtitle: sea_orm::Set(params.download_ai_subtitle.unwrap_or(true)),
+                ai_subtitle_language: sea_orm::Set(ai_subtitle_language.clone()),
+                ai_rename: sea_orm::Set(params.ai_rename.unwrap_or(false)),
+                ai_rename_video_prompt: sea_orm::Set(params.ai_rename_video_prompt.clone().unwrap_or_default()),
+                ai_rename_audio_prompt: sea_orm::Set(params.ai_rename_audio_prompt.clone().unwrap_or_default()),
+                ai_rename_enable_multi_page: sea_orm::Set(params.ai_rename_enable_multi_page.unwrap_or(false)),
+                ai_rename_enable_collection: sea_orm::Set(params.ai_rename_enable_collection.unwrap_or(false)),
+                ai_rename_enable_bangumi: sea_orm::Set(params.ai_rename_enable_bangumi.unwrap_or(false)),
+                ai_rename_rename_parent_dir: sea_orm::Set(params.ai_rename_rename_parent_dir.unwrap_or(false)),
+                ..Default::default()
+            };
+
+            let insert_result = video_source::Entity::insert(pugv).exec(&txn).await?;
+            std::fs::create_dir_all(&params.path).map_err(|e| anyhow!("创建目录失败: {}", e))?;
+            info!("新课程添加完成: {} (season_id={})", params.name, params.source_id);
+
+            AddVideoSourceResponse {
+                success: true,
+                source_id: insert_result.last_insert_id,
+                source_type: "pugv".to_string(),
+                message: "课程添加成功".to_string(),
+            }
+        }
+        "manga" => {
+            // 哔哩哔哩漫画以 comic_id 唯一标识，
+            // 链接形如 https://manga.bilibili.com/detail/mc25969（25969 即 comic_id）
+            if params.source_id.is_empty() {
+                return Err(anyhow!("漫画标识不能为空，请提供漫画链接（mc 后面的数字）或直接填写 comic_id").into());
+            }
+
+            let existing = video_source::Entity::find()
+                .filter(video_source::Column::Type.eq(3))
+                .filter(video_source::Column::MediaId.eq(&params.source_id))
+                .one(&txn)
+                .await?;
+
+            if let Some(existing) = existing {
+                return Ok(AddVideoSourceResponse {
+                    success: false,
+                    source_id: existing.id,
+                    source_type: "manga".to_string(),
+                    message: format!("该漫画已存在：{}", existing.name),
+                });
+            }
+
+            let keyword_filters_json = params
+                .keyword_filters
+                .as_ref()
+                .filter(|kf| !kf.is_empty())
+                .map(|kf| serde_json::to_string(kf).unwrap_or_default());
+            let keyword_filter_mode = params.keyword_filter_mode.clone();
+            let now = crate::utils::time_format::now_standard_string();
+
+            let manga = video_source::ActiveModel {
+                id: sea_orm::ActiveValue::NotSet,
+                name: sea_orm::Set(params.name.clone()),
+                path: sea_orm::Set(params.path.clone()),
+                r#type: sea_orm::Set(3), // 3 表示漫画类型
+                latest_row_at: sea_orm::Set(now.clone()),
+                created_at: sea_orm::Set(now),
+                // 复用 media_id 存 comic_id（不新增漫画专属列）
+                media_id: sea_orm::Set(Some(params.source_id.clone())),
+                scan_deleted_videos: sea_orm::Set(false),
+                scan_deleted_videos_once: sea_orm::Set(false),
+                filter_option: sea_orm::Set(source_filter_option.clone()),
+                keyword_filters: sea_orm::Set(keyword_filters_json),
+                keyword_filter_mode: sea_orm::Set(keyword_filter_mode),
+                audio_only: sea_orm::Set(false),
+                split_chapters_after_download: sea_orm::Set(false),
+                // 漫画没有充电 / 弹幕 / 字幕概念，强制关闭避免走通用链路
+                download_charge_videos: sea_orm::Set(false),
+                download_danmaku: sea_orm::Set(false),
+                download_subtitle: sea_orm::Set(false),
+                download_ai_subtitle: sea_orm::Set(false),
+                ai_subtitle_language: sea_orm::Set(ai_subtitle_language.clone()),
+                ai_rename: sea_orm::Set(params.ai_rename.unwrap_or(false)),
+                ai_rename_video_prompt: sea_orm::Set(params.ai_rename_video_prompt.clone().unwrap_or_default()),
+                ai_rename_audio_prompt: sea_orm::Set(params.ai_rename_audio_prompt.clone().unwrap_or_default()),
+                ai_rename_enable_multi_page: sea_orm::Set(params.ai_rename_enable_multi_page.unwrap_or(false)),
+                ai_rename_enable_collection: sea_orm::Set(params.ai_rename_enable_collection.unwrap_or(false)),
+                ai_rename_enable_bangumi: sea_orm::Set(params.ai_rename_enable_bangumi.unwrap_or(false)),
+                ai_rename_rename_parent_dir: sea_orm::Set(params.ai_rename_rename_parent_dir.unwrap_or(false)),
+                ..Default::default()
+            };
+
+            let insert_result = video_source::Entity::insert(manga).exec(&txn).await?;
+            std::fs::create_dir_all(&params.path).map_err(|e| anyhow!("创建目录失败: {}", e))?;
+            info!("新漫画添加完成: {} (comic_id={})", params.name, params.source_id);
+
+            AddVideoSourceResponse {
+                success: true,
+                source_id: insert_result.last_insert_id,
+                source_type: "manga".to_string(),
+                message: "漫画添加成功".to_string(),
+            }
+        }
         "watch_later" => {
             // 稍后观看只能有一个，检查是否已存在
             let existing = watch_later::Entity::find().count(&txn).await?;
@@ -5927,7 +6871,7 @@ pub async fn update_video_source_enabled_internal(
                 message: format!("稍后观看已{}", if enabled { "启用" } else { "禁用" }),
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             let bangumi = video_source::Entity::find_by_id(id)
                 .one(&txn)
                 .await?
@@ -5944,7 +6888,7 @@ pub async fn update_video_source_enabled_internal(
             crate::api::response::UpdateVideoSourceEnabledResponse {
                 success: true,
                 source_id: id,
-                source_type: "bangumi".to_string(),
+                source_type: source_type.to_string(),
                 enabled,
                 message: format!("番剧 {} 已{}", bangumi.name, if enabled { "启用" } else { "禁用" }),
             }
@@ -5980,7 +6924,9 @@ pub async fn delete_video_source(
     let delete_local_files = params.delete_local_files;
     let delete_queue_busy = crate::task::DELETE_TASK_QUEUE.is_processing();
     let has_pending_delete_tasks = crate::task::DELETE_TASK_QUEUE.queue_length().await > 0;
-    let scanning = crate::task::is_scanning();
+    // round_active 覆盖外源扫描结束后到 B 站扫描开始前的空窗和扫描后处理阶段；
+    // 这些时段虽然 is_scanning=false，但源循环仍可能把已删源 upsert 回来，必须按「扫描中」入队。
+    let scanning = crate::task::is_scanning() || crate::task::is_round_active();
     let task_running = crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running();
 
     // 扫描中、删除处理中，或已有待删任务时：统一入队，避免并发删除触发 database is locked。
@@ -6069,6 +7015,7 @@ pub async fn delete_video_source(
 
     // 直删期间若有新请求入队，立即后台处理，避免堆积到下一轮扫描。
     if !crate::task::is_scanning()
+        && !crate::task::is_round_active()
         && !crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
         && crate::task::DELETE_TASK_QUEUE.queue_length().await > 0
         && !crate::task::DELETE_TASK_QUEUE.is_processing()
@@ -6145,11 +7092,20 @@ pub async fn delete_video_source(
 )]
 pub async fn delete_video(
     Extension(db): Extension<Arc<DatabaseConnection>>,
-    Path(id): Path<i32>,
+    Path(resource_id): Path<String>,
 ) -> Result<ApiResponse<crate::api::response::DeleteVideoResponse>, ApiError> {
+    if let Some(id) = crate::youtube::unified_youtube_id(&resource_id) {
+        return Ok(ApiResponse::ok(
+            crate::youtube::delete_unified_youtube_video(db.as_ref(), id).await?,
+        ));
+    }
+    let id = resource_id
+        .parse::<i32>()
+        .map_err(|_| crate::api::error::InnerApiError::BadRequest("无效的视频ID".to_string()))?;
     let video_delete_queue_busy = crate::task::VIDEO_DELETE_TASK_QUEUE.is_processing();
     let has_pending_video_delete_tasks = crate::task::VIDEO_DELETE_TASK_QUEUE.queue_length().await > 0;
-    let scanning = crate::task::is_scanning();
+    // 与视频源删除一致：整轮扫描活动（含空窗与后处理）都按扫描中入队，避免直删与扫描源循环互相打架。
+    let scanning = crate::task::is_scanning() || crate::task::is_round_active();
     let task_running = crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running();
 
     // 扫描中、任务运行中、视频删除处理中，或已有待删任务时：统一入队，避免直删与扫描/批量删除互相打架。
@@ -6211,6 +7167,7 @@ pub async fn delete_video(
 
     // 直删期间若有新请求入队，立即后台处理，避免等待下一轮扫描。
     if !crate::task::is_scanning()
+        && !crate::task::is_round_active()
         && !crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
         && crate::task::VIDEO_DELETE_TASK_QUEUE.queue_length().await > 0
         && !crate::task::VIDEO_DELETE_TASK_QUEUE.is_processing()
@@ -6491,13 +7448,27 @@ async fn cleanup_root_metadata_if_no_media(root_dir: &std::path::Path, deleted_c
 }
 
 #[derive(Debug, Clone)]
-struct LocalSourceCleanupPlan {
-    log_name: String,
-    base_path: String,
-    base_dir_label: &'static str,
-    flat_folder: bool,
-    orphaned_videos: Vec<video::Model>,
-    pages_by_video_id: HashMap<i32, Vec<page::Model>>,
+enum LocalSourceCleanupPlan {
+    Bilibili {
+        log_name: String,
+        base_path: String,
+        base_dir_label: &'static str,
+        flat_folder: bool,
+        orphaned_videos: Vec<video::Model>,
+        pages_by_video_id: HashMap<i32, Vec<page::Model>>,
+    },
+    External {
+        log_name: String,
+        platform_label: &'static str,
+        base_path: String,
+        flat_folder: bool,
+        remove_base_dir: bool,
+        output_paths: Vec<String>,
+        /// 本来源的原始链接：用于确认 `tvshow.nfo` 确实是本来源生成的。
+        source_url: String,
+        /// 该目录是否与其他来源重叠（共享时不能删合集级图片）。
+        shared_path: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -6529,7 +7500,7 @@ async fn build_local_source_cleanup_plan(
         }
     }
 
-    Ok(LocalSourceCleanupPlan {
+    Ok(LocalSourceCleanupPlan::Bilibili {
         log_name,
         base_path,
         base_dir_label,
@@ -6803,14 +7774,147 @@ async fn delete_video_files_from_pages(conn: &impl ConnectionTrait, video_id: i3
 }
 
 async fn execute_local_source_cleanup_plan(conn: &impl ConnectionTrait, plan: LocalSourceCleanupPlan) {
-    let LocalSourceCleanupPlan {
-        log_name,
-        base_path,
-        base_dir_label,
-        flat_folder,
-        orphaned_videos,
-        pages_by_video_id,
-    } = plan;
+    let (log_name, base_path, base_dir_label, flat_folder, orphaned_videos, pages_by_video_id) = match plan {
+        LocalSourceCleanupPlan::Bilibili {
+            log_name,
+            base_path,
+            base_dir_label,
+            flat_folder,
+            orphaned_videos,
+            pages_by_video_id,
+        } => (
+            log_name,
+            base_path,
+            base_dir_label,
+            flat_folder,
+            orphaned_videos,
+            pages_by_video_id,
+        ),
+        LocalSourceCleanupPlan::External {
+            log_name,
+            platform_label,
+            base_path,
+            flat_folder,
+            remove_base_dir,
+            output_paths,
+            source_url,
+            shared_path,
+        } => {
+            if is_dangerous_path_for_deletion(&base_path) {
+                warn!(platform = platform_label, path = %base_path, "检测到危险路径，跳过{} 本地清理", log_name);
+                return;
+            }
+
+            let base = std::path::PathBuf::from(&base_path);
+            let normalized_base = normalize_file_path(&base_path).trim_end_matches('/').to_string();
+            if !flat_folder && remove_base_dir {
+                if base.is_dir() {
+                    match get_directory_size(&base_path) {
+                        Ok(size) => {
+                            let size_mb = size as f64 / 1024.0 / 1024.0;
+                            info!(platform = platform_label, path = %base.display(), size_mb, "开始删除{} 完整目录", log_name);
+                            match std::fs::remove_dir_all(&base) {
+                                Ok(()) => {
+                                    info!(platform = platform_label, path = %base.display(), "{} 完整目录已删除", log_name)
+                                }
+                                Err(error) => {
+                                    error!(platform = platform_label, path = %base.display(), %error, "删除{} 完整目录失败", log_name)
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            warn!(platform = platform_label, path = %base.display(), %error, "无法计算{} 目录大小，继续删除", log_name);
+                            match std::fs::remove_dir_all(&base) {
+                                Ok(()) => {
+                                    info!(platform = platform_label, path = %base.display(), "{} 完整目录已删除", log_name)
+                                }
+                                Err(error) => {
+                                    error!(platform = platform_label, path = %base.display(), %error, "删除{} 完整目录失败", log_name)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    info!(platform = platform_label, path = %base.display(), "{} 本地目录不存在，无需清理", log_name);
+                }
+                return;
+            }
+
+            let mut deleted_paths = HashSet::new();
+            for output_path in output_paths {
+                let output = std::path::PathBuf::from(&output_path);
+                let normalized_output = normalize_file_path(&output_path);
+                if !normalized_output.starts_with(&format!("{normalized_base}/")) {
+                    warn!(platform = platform_label, path = %output.display(), base = %base.display(), "记录路径不在视频源目录内，跳过本地清理");
+                    continue;
+                }
+
+                let Some(parent) = output.parent() else {
+                    continue;
+                };
+                if !flat_folder && parent != base && deleted_paths.insert(parent.to_path_buf()) {
+                    if parent.is_dir() {
+                        match std::fs::remove_dir_all(parent) {
+                            Ok(()) => {
+                                info!(platform = platform_label, path = %parent.display(), "{} 视频完整目录已删除", log_name)
+                            }
+                            Err(error) => {
+                                warn!(platform = platform_label, path = %parent.display(), %error, "删除{} 视频完整目录失败", log_name)
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let stem = output.file_stem().and_then(|value| value.to_str()).unwrap_or("");
+                let Ok(entries) = std::fs::read_dir(parent) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+                    let is_recorded_file = path == output
+                        || (!stem.is_empty()
+                            && (name.starts_with(&format!("{stem}."))
+                                || name.starts_with(&format!("{stem}-thumb."))
+                                || name.starts_with(&format!("{stem}-fanart."))
+                                || name.starts_with(&format!("{stem}-poster."))));
+                    let is_image_dir = path.is_dir() && !stem.is_empty() && name == format!("{stem}-images");
+                    let result = if is_image_dir {
+                        std::fs::remove_dir_all(&path)
+                    } else if is_recorded_file && path.is_file() {
+                        std::fs::remove_file(&path)
+                    } else {
+                        continue;
+                    };
+                    match result {
+                        Ok(()) => {
+                            info!(platform = platform_label, path = %path.display(), "{} 已记录媒体或附属文件已删除", log_name)
+                        }
+                        Err(error) => {
+                            warn!(platform = platform_label, path = %path.display(), %error, "删除{} 已记录媒体或附属文件失败", log_name)
+                        }
+                    }
+                }
+            }
+
+            // 合集级附属文件（poster/folder/landscape/fanart、tvshow.nfo、season.nfo）
+            // 没有视频文件名前缀，上面按 stem 删文件永远碰不到，删源后会一直留在目录里。
+            let cleaned_series_files = remove_owned_series_sidecars(&base, &source_url, shared_path);
+            if cleaned_series_files > 0 {
+                info!(
+                    platform = platform_label,
+                    path = %base.display(),
+                    cleaned_series_files,
+                    "{} 合集级图片/NFO 已清理",
+                    log_name
+                );
+            }
+            cleanup_empty_dir_if_empty(&base_path, &format!("{}视频源基础目录", platform_label));
+            info!(platform = platform_label, "{} 本地文件清理完成", log_name);
+            return;
+        }
+    };
 
     if is_dangerous_path_for_deletion(&base_path) {
         warn!("检测到危险路径，跳过删除: {}", base_path);
@@ -6948,8 +8052,37 @@ async fn delete_orphaned_videos_from_db(
 fn is_supported_delete_video_source_type(source_type: &str) -> bool {
     matches!(
         source_type,
-        "collection" | "favorite" | "submission" | "watch_later" | "bangumi"
+        "collection"
+            | "favorite"
+            | "submission"
+            | "watch_later"
+            | "bangumi"
+            | "pugv"
+            | "manga"
+            | "youtube"
+            | "douyin"
+            | "tiktok"
     )
+}
+
+/// 视频源类型字符串 → 面向用户的中文名（B 站原生源）。
+fn bili_source_type_label(source_type: &str) -> &'static str {
+    match source_type {
+        "bangumi" => "番剧",
+        "pugv" => "课程",
+        "manga" => "漫画",
+        _ => "视频源",
+    }
+}
+
+/// 视频源类型字符串 → `video.source_type` 数值（B 站原生源）。
+fn bili_source_type_code(source_type: &str) -> Option<i32> {
+    match source_type {
+        "bangumi" => Some(1),
+        "pugv" => Some(2),
+        "manga" => Some(3),
+        _ => None,
+    }
 }
 
 fn delete_video_source_missing_message(source_type: &str) -> String {
@@ -6959,17 +8092,41 @@ fn delete_video_source_missing_message(source_type: &str) -> String {
         "submission" => "未找到指定的UP主投稿".to_string(),
         "watch_later" => "未找到指定的稍后再看".to_string(),
         "bangumi" => "未找到指定的番剧".to_string(),
+        "pugv" => "未找到指定的课程".to_string(),
+        "manga" => "未找到指定的漫画".to_string(),
+        "youtube" => "未找到指定的 YouTube 视频源".to_string(),
+        "douyin" => "未找到指定的抖音视频源".to_string(),
+        "tiktok" => "未找到指定的 TikTok 视频源".to_string(),
         _ => format!("不支持的视频源类型: {}", source_type),
     }
 }
 
-async fn delete_video_source_record_exists(db: &impl ConnectionTrait, source_type: &str, id: i32) -> Result<bool> {
+/// 检查指定类型的视频源记录是否仍存在。
+/// 供删除接口与扫描循环复用：扫描期间源被删后，源循环必须跳过它，不能靠 upsert 把它复活。
+pub(crate) async fn delete_video_source_record_exists(
+    db: &impl ConnectionTrait,
+    source_type: &str,
+    id: i32,
+) -> Result<bool> {
     match source_type {
         "collection" => Ok(collection::Entity::find_by_id(id).one(db).await?.is_some()),
         "favorite" => Ok(favorite::Entity::find_by_id(id).one(db).await?.is_some()),
         "submission" => Ok(submission::Entity::find_by_id(id).one(db).await?.is_some()),
         "watch_later" => Ok(watch_later::Entity::find_by_id(id).one(db).await?.is_some()),
-        "bangumi" => Ok(video_source::Entity::find_by_id(id).one(db).await?.is_some()),
+        "bangumi" | "pugv" | "manga" => Ok(video_source::Entity::find_by_id(id).one(db).await?.is_some()),
+        "youtube" | "douyin" | "tiktok" => {
+            let Some(source) = youtube_source::Entity::find_by_id(id).one(db).await? else {
+                return Ok(false);
+            };
+            let actual_platform = if source.source_type.starts_with("douyin") {
+                "douyin"
+            } else if source.source_type.starts_with("tiktok") {
+                "tiktok"
+            } else {
+                "youtube"
+            };
+            Ok(actual_platform == source_type)
+        }
         _ => Err(anyhow!("不支持的视频源类型: {}", source_type)),
     }
 }
@@ -6984,13 +8141,176 @@ async fn find_videos_by_source_relation(
         "favorite" => video::Entity::find().filter(video::Column::FavoriteId.eq(id)),
         "submission" => video::Entity::find().filter(video::Column::SubmissionId.eq(id)),
         "watch_later" => video::Entity::find().filter(video::Column::WatchLaterId.eq(id)),
-        "bangumi" => video::Entity::find()
+        "bangumi" | "pugv" | "manga" => video::Entity::find()
             .filter(video::Column::SourceId.eq(id))
-            .filter(video::Column::SourceType.eq(1)),
+            .filter(video::Column::SourceType.eq(bili_source_type_code(source_type).unwrap_or(1))),
         _ => return Err(anyhow!("不支持的视频源类型: {}", source_type)),
     };
 
     Ok(query.all(conn).await?)
+}
+
+/// 字幕相关选项被重新启用或修改后，把该视频源下分页的「字幕」子任务状态位清 0。
+///
+/// 背景：`Status::set_result()` 会把 `Skipped`/`Succeeded` 一律写成 `STATUS_OK`，
+/// 而 `should_run()` 只检查状态是否小于 `STATUS_MAX_RETRY`。所以只要首轮扫描时
+/// 字幕开关是关的、或当时没登录导致 `subtitles: []`，字幕位就会被永久钉死在
+/// OK；后来把开关打开 / 补上 Cookie 也不会再跑字幕链路。这里在配置变更时
+/// 显式复位，让下一轮扫描真的重试一次。
+///
+/// 同时清掉 video 级「分 P 下载」位和完成标记，否则 `video.download_status >=
+/// STATUS_COMPLETED` 的筛选条件会把整个视频挡在扫描队列之外。
+///
+/// 实现上按「状态值」整批 UPDATE：一个源里分页状态通常只有个位数种取值，
+/// 上万页的源也只需几条 SQL，不再逐页 UPDATE。
+async fn reset_page_subtitle_statuses(conn: &impl ConnectionTrait, source_type: &str, id: i32) -> Result<usize> {
+    // YouTube / 抖音 / TikTok 走的是另一套表，没有 B 站 page 记录
+    if matches!(source_type, "youtube" | "douyin" | "tiktok") {
+        return Ok(0);
+    }
+    let videos = find_videos_by_source_relation(conn, source_type, id).await?;
+    let video_ids: Vec<i32> = videos.iter().map(|model| model.id).collect();
+    if video_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut changed = 0usize;
+    for current_status in distinct_page_download_statuses(conn, &video_ids).await? {
+        let mut page_status = PageStatus::from(current_status);
+        if page_status.get(PAGE_STATUS_SUBTITLE_INDEX) == 0 {
+            continue;
+        }
+        page_status.set(PAGE_STATUS_SUBTITLE_INDEX, 0);
+        let updated: u32 = page_status.into();
+        changed += page::Entity::update_many()
+            .col_expr(page::Column::DownloadStatus, sea_orm::sea_query::Expr::value(updated))
+            .filter(page::Column::VideoId.is_in(video_ids.clone()))
+            .filter(page::Column::DownloadStatus.eq(current_status))
+            .exec(conn)
+            .await?
+            .rows_affected as usize;
+    }
+
+    if changed > 0 {
+        for current_status in distinct_video_download_statuses(conn, &video_ids).await? {
+            let mut video_status = VideoStatus::from(current_status);
+            if video_status.get(VIDEO_STATUS_PAGE_DOWNLOAD_INDEX) != crate::utils::status::STATUS_OK {
+                continue;
+            }
+            video_status.set(VIDEO_STATUS_PAGE_DOWNLOAD_INDEX, 0);
+            let updated: u32 = video_status.into();
+            video::Entity::update_many()
+                .col_expr(video::Column::DownloadStatus, sea_orm::sea_query::Expr::value(updated))
+                .filter(video::Column::Id.is_in(video_ids.clone()))
+                .filter(video::Column::DownloadStatus.eq(current_status))
+                .exec(conn)
+                .await?;
+        }
+    }
+    Ok(changed)
+}
+
+/// 该源下所有分页的 `download_status` 去重值（逐页取回再 UPDATE 会被页数拖慢）。
+async fn distinct_page_download_statuses(conn: &impl ConnectionTrait, video_ids: &[i32]) -> Result<Vec<u32>> {
+    Ok(page::Entity::find()
+        .select_only()
+        .column(page::Column::DownloadStatus)
+        .filter(page::Column::VideoId.is_in(video_ids.to_vec()))
+        .distinct()
+        .into_tuple::<u32>()
+        .all(conn)
+        .await?)
+}
+
+/// 该源下所有视频的 `download_status` 去重值。
+async fn distinct_video_download_statuses(conn: &impl ConnectionTrait, video_ids: &[i32]) -> Result<Vec<u32>> {
+    Ok(video::Entity::find()
+        .select_only()
+        .column(video::Column::DownloadStatus)
+        .filter(video::Column::Id.is_in(video_ids.to_vec()))
+        .distinct()
+        .into_tuple::<u32>()
+        .all(conn)
+        .await?)
+}
+
+/// 读取「变更前」的字幕相关选项，用于判断这次保存是否真的改了字幕设置。
+///
+/// 前端每次保存都会带上完整选项对象，只看 `params` 里是不是 `Some(true)` 会把
+/// 每一次保存都当成「重新打开字幕」，让整个源的字幕被无谓重下。
+async fn previous_bilibili_subtitle_options(
+    conn: &impl ConnectionTrait,
+    source_type: &str,
+    id: i32,
+) -> Option<(bool, bool, String)> {
+    match source_type {
+        "collection" => collection::Entity::find_by_id(id)
+            .one(conn)
+            .await
+            .ok()
+            .flatten()
+            .map(|model| {
+                (
+                    model.download_subtitle,
+                    model.download_ai_subtitle,
+                    model.ai_subtitle_language,
+                )
+            }),
+        // 每种源类型的字幕开关都存在各自的表里（`update_video_source_download_options_internal`
+        // 也是按同一张表读写的）。早期实现把所有 B 站源都当成 `video_source`，于是
+        // 收藏夹改 AI 语言时读不到旧值、UP 主投稿源读到的是另一张表的数据。
+        "submission" => submission::Entity::find_by_id(id)
+            .one(conn)
+            .await
+            .ok()
+            .flatten()
+            .map(|model| {
+                (
+                    model.download_subtitle,
+                    model.download_ai_subtitle,
+                    model.ai_subtitle_language,
+                )
+            }),
+        "favorite" => favorite::Entity::find_by_id(id)
+            .one(conn)
+            .await
+            .ok()
+            .flatten()
+            .map(|model| {
+                (
+                    model.download_subtitle,
+                    model.download_ai_subtitle,
+                    model.ai_subtitle_language,
+                )
+            }),
+        "bangumi" | "pugv" | "manga" => {
+            video_source::Entity::find_by_id(id)
+                .one(conn)
+                .await
+                .ok()
+                .flatten()
+                .map(|model| {
+                    (
+                        model.download_subtitle,
+                        model.download_ai_subtitle,
+                        model.ai_subtitle_language,
+                    )
+                })
+        }
+        "watch_later" => watch_later::Entity::find_by_id(id)
+            .one(conn)
+            .await
+            .ok()
+            .flatten()
+            .map(|model| {
+                (
+                    model.download_subtitle,
+                    model.download_ai_subtitle,
+                    model.ai_subtitle_language,
+                )
+            }),
+        _ => None,
+    }
 }
 
 async fn clear_video_source_relation(conn: &impl ConnectionTrait, source_type: &str, id: i32) -> Result<()> {
@@ -7035,7 +8355,7 @@ async fn clear_video_source_relation(conn: &impl ConnectionTrait, source_type: &
                 .exec(conn)
                 .await?;
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             video::Entity::update_many()
                 .col_expr(
                     video::Column::SourceId,
@@ -7046,7 +8366,7 @@ async fn clear_video_source_relation(conn: &impl ConnectionTrait, source_type: &
                     sea_orm::sea_query::Expr::value(sea_orm::Value::Int(None)),
                 )
                 .filter(video::Column::SourceId.eq(id))
-                .filter(video::Column::SourceType.eq(1))
+                .filter(video::Column::SourceType.eq(bili_source_type_code(source_type).unwrap_or(1)))
                 .exec(conn)
                 .await?;
         }
@@ -7157,6 +8477,18 @@ pub async fn delete_video_source_internal(
     let txn = crate::database::begin_traced_transaction(&db, "api.handler.delete_video_source").await?;
 
     if !delete_video_source_record_exists(&txn, source_type.as_str(), id).await? {
+        if matches!(source_type.as_str(), "youtube" | "douyin" | "tiktok") {
+            let response = crate::api::response::DeleteVideoSourceResponse {
+                success: true,
+                source_id: id,
+                source_type: source_type.clone(),
+                message: format!("{}，可能已经删除", delete_video_source_missing_message(&source_type)),
+            };
+            txn.commit().await?;
+            notify_video_sources_changed();
+            notify_videos_changed();
+            return Ok(response);
+        }
         let (response, orphan_cleanup_plan) =
             cleanup_missing_video_source_references(&txn, source_type.as_str(), id, delete_local_files).await?;
         txn.commit().await?;
@@ -7427,7 +8759,7 @@ pub async fn delete_video_source_internal(
                 message: "稍后再看已成功删除".to_string(),
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             // 查找要删除的番剧
             let bangumi = video_source::Entity::find_by_id(id)
                 .one(&txn)
@@ -7437,7 +8769,7 @@ pub async fn delete_video_source_internal(
             // 获取属于该番剧的视频
             let videos = video::Entity::find()
                 .filter(video::Column::SourceId.eq(id))
-                .filter(video::Column::SourceType.eq(1)) // 番剧类型
+                .filter(video::Column::SourceType.eq(bili_source_type_code(&source_type).unwrap_or(1)))
                 .all(&txn)
                 .await?;
 
@@ -7452,7 +8784,7 @@ pub async fn delete_video_source_internal(
                     sea_orm::sea_query::Expr::value(sea_orm::Value::Int(None)),
                 )
                 .filter(video::Column::SourceId.eq(id))
-                .filter(video::Column::SourceType.eq(1))
+                .filter(video::Column::SourceType.eq(bili_source_type_code(&source_type).unwrap_or(1)))
                 .exec(&txn)
                 .await?;
 
@@ -7492,8 +8824,68 @@ pub async fn delete_video_source_internal(
             crate::api::response::DeleteVideoSourceResponse {
                 success: true,
                 source_id: id,
-                source_type: "bangumi".to_string(),
+                source_type: source_type.to_string(),
                 message: format!("番剧 {} 已成功删除", bangumi.name),
+            }
+        }
+        "youtube" | "douyin" | "tiktok" => {
+            let platform_label = if source_type == "douyin" {
+                "抖音"
+            } else if source_type == "tiktok" {
+                "TikTok"
+            } else {
+                "YouTube"
+            };
+            let source = youtube_source::Entity::find_by_id(id)
+                .one(&txn)
+                .await?
+                .ok_or_else(|| anyhow!("未找到指定的{platform_label}视频源"))?;
+            let videos = youtube_video::Entity::find()
+                .filter(youtube_video::Column::SourceId.eq(id))
+                .all(&txn)
+                .await?;
+
+            if delete_local_files {
+                let shared_path = external_source_path_is_shared(&txn, source.id, &source.path).await?;
+                let remove_base_dir = !source.flat_folder && !shared_path;
+                if !source.flat_folder && !remove_base_dir {
+                    info!(
+                        platform = platform_label,
+                        source_id = source.id,
+                        path = %source.path,
+                        "视频源目录与其他来源重叠，仅清理当前来源已记录的视频目录"
+                    );
+                }
+                cleanup_plan = Some(LocalSourceCleanupPlan::External {
+                    log_name: format!("{platform_label}视频源「{}」", source.name),
+                    platform_label,
+                    base_path: source.path.clone(),
+                    flat_folder: source.flat_folder,
+                    remove_base_dir,
+                    output_paths: videos.iter().filter_map(|video| video.output_path.clone()).collect(),
+                    source_url: source.url.clone(),
+                    shared_path,
+                });
+            }
+
+            youtube_video::Entity::delete_many()
+                .filter(youtube_video::Column::SourceId.eq(id))
+                .exec(&txn)
+                .await?;
+            youtube_source::Entity::delete_by_id(id).exec(&txn).await?;
+
+            crate::api::response::DeleteVideoSourceResponse {
+                success: true,
+                source_id: id,
+                source_type: source_type.clone(),
+                message: if delete_local_files {
+                    format!("{platform_label}视频源 {}、下载记录及本地文件已删除", source.name)
+                } else {
+                    format!(
+                        "{platform_label}视频源 {} 和下载记录已删除，本地文件已保留",
+                        source.name
+                    )
+                },
             }
         }
         _ => return Err(anyhow!("不支持的视频源类型: {}", source_type).into()),
@@ -7519,7 +8911,10 @@ pub async fn delete_video_source_internal(
 
 fn schedule_delete_tasks_after_active_work_finishes(db: Arc<DatabaseConnection>) {
     tokio::spawn(async move {
-        while crate::task::is_scanning() || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running() {
+        while crate::task::is_scanning()
+            || crate::task::is_round_active()
+            || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
@@ -7531,7 +8926,10 @@ fn schedule_delete_tasks_after_active_work_finishes(db: Arc<DatabaseConnection>)
 
 fn schedule_video_delete_tasks_after_active_work_finishes(db: Arc<DatabaseConnection>) {
     tokio::spawn(async move {
-        while crate::task::is_scanning() || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running() {
+        while crate::task::is_scanning()
+            || crate::task::is_round_active()
+            || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
@@ -7669,6 +9067,8 @@ pub async fn retry_charge_videos_for_source_internal(
             )
         }
         "bangumi" => return Err(anyhow!("番剧源不支持重试充电视频").into()),
+        "pugv" => return Err(anyhow!("课程源不支持重试充电视频").into()),
+        "manga" => return Err(anyhow!("漫画源不支持重试充电视频").into()),
         _ => return Err(anyhow!("不支持的视频源类型: {}", source_type).into()),
     };
 
@@ -7965,7 +9365,7 @@ pub async fn update_video_source_scan_deleted_internal(
                 ),
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             let video_source = video_source::Entity::find_by_id(id)
                 .one(&txn)
                 .await?
@@ -7990,12 +9390,65 @@ pub async fn update_video_source_scan_deleted_internal(
             crate::api::response::UpdateVideoSourceScanDeletedResponse {
                 success: true,
                 source_id: id,
-                source_type: "bangumi".to_string(),
+                source_type: source_type.to_string(),
                 scan_deleted_videos,
                 scan_deleted_videos_once,
                 message: build_scan_deleted_message(
                     "番剧",
                     Some(&video_source.name),
+                    requested_scan_deleted_videos,
+                    requested_scan_deleted_videos_once,
+                ),
+            }
+        }
+        "youtube" | "douyin" | "tiktok" => {
+            let platform_label = if source_type == "douyin" {
+                "抖音"
+            } else if source_type == "tiktok" {
+                "TikTok"
+            } else {
+                "YouTube"
+            };
+            let source = youtube_source::Entity::find_by_id(id)
+                .one(&txn)
+                .await?
+                .ok_or_else(|| anyhow!("未找到指定的{platform_label}视频源"))?;
+            let actual_platform = if source.source_type.starts_with("douyin") {
+                "douyin"
+            } else if source.source_type.starts_with("tiktok") {
+                "tiktok"
+            } else {
+                "youtube"
+            };
+            if actual_platform != source_type {
+                return Err(anyhow!("视频源平台不匹配").into());
+            }
+
+            let (scan_deleted_videos, scan_deleted_videos_once) = resolve_scan_deleted_modes(
+                source.scan_deleted_videos,
+                source.scan_deleted_videos_once,
+                requested_scan_deleted_videos,
+                requested_scan_deleted_videos_once,
+            )?;
+
+            youtube_source::Entity::update(youtube_source::ActiveModel {
+                id: sea_orm::ActiveValue::Unchanged(id),
+                scan_deleted_videos: sea_orm::Set(scan_deleted_videos),
+                scan_deleted_videos_once: sea_orm::Set(scan_deleted_videos_once),
+                ..Default::default()
+            })
+            .exec(&txn)
+            .await?;
+
+            crate::api::response::UpdateVideoSourceScanDeletedResponse {
+                success: true,
+                source_id: id,
+                source_type: actual_platform.to_string(),
+                scan_deleted_videos,
+                scan_deleted_videos_once,
+                message: build_scan_deleted_message(
+                    platform_label,
+                    Some(&source.name),
                     requested_scan_deleted_videos,
                     requested_scan_deleted_videos_once,
                 ),
@@ -8041,6 +9494,9 @@ pub async fn update_video_source_download_options_internal(
 ) -> Result<crate::api::response::UpdateVideoSourceDownloadOptionsResponse, ApiError> {
     let txn =
         crate::database::begin_traced_transaction(&db, "api.handler.update_video_source_download_options").await?;
+
+    // 必须在更新前读「变更前」的字幕选项：下面每个分支都会先写库。
+    let previous_subtitle_options = previous_bilibili_subtitle_options(&txn, &source_type, id).await;
 
     let result = match source_type.as_str() {
         "collection" => {
@@ -8461,7 +9917,7 @@ pub async fn update_video_source_download_options_internal(
                 message: "稍后观看的下载选项已更新".to_string(),
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             let video_source = video_source::Entity::find_by_id(id)
                 .one(&txn)
                 .await?
@@ -8533,7 +9989,7 @@ pub async fn update_video_source_download_options_internal(
             crate::api::response::UpdateVideoSourceDownloadOptionsResponse {
                 success: true,
                 source_id: id,
-                source_type: "bangumi".to_string(),
+                source_type: source_type.to_string(),
                 collection_aggregate_enabled: false,
                 collection_aggregate_season_number: None,
                 audio_only,
@@ -8557,12 +10013,161 @@ pub async fn update_video_source_download_options_internal(
                 message: format!("番剧 {} 的下载选项已更新", video_source.name),
             }
         }
+        "youtube" | "douyin" | "tiktok" => {
+            let platform_label = if source_type == "douyin" {
+                "抖音"
+            } else if source_type == "tiktok" {
+                "TikTok"
+            } else {
+                "YouTube"
+            };
+            let source = youtube_source::Entity::find_by_id(id)
+                .one(&txn)
+                .await?
+                .ok_or_else(|| anyhow!("未找到指定的{platform_label}视频源"))?;
+            let actual_platform = if source.source_type.starts_with("douyin") {
+                "douyin"
+            } else if source.source_type.starts_with("tiktok") {
+                "tiktok"
+            } else {
+                "youtube"
+            };
+            if actual_platform != source_type {
+                return Err(anyhow!("视频源平台不匹配").into());
+            }
+
+            let audio_only = params.audio_only.unwrap_or(source.audio_only);
+            let audio_only_m4a_only = params.audio_only_m4a_only.unwrap_or(source.audio_only_m4a_only);
+            let flat_folder = params.flat_folder.unwrap_or(source.flat_folder);
+            let download_danmaku = params.download_danmaku.unwrap_or(source.download_danmaku);
+            let download_subtitle = params.download_subtitle.unwrap_or(source.download_subtitle);
+            let ai_subtitle_language =
+                ai_subtitle_language_from_request(&params.ai_subtitle_language, &source.ai_subtitle_language);
+            let ai_rename = params.ai_rename.unwrap_or(source.ai_rename);
+            let ai_rename_video_prompt = params
+                .ai_rename_video_prompt
+                .clone()
+                .unwrap_or(source.ai_rename_video_prompt.clone());
+            let ai_rename_audio_prompt = params
+                .ai_rename_audio_prompt
+                .clone()
+                .unwrap_or(source.ai_rename_audio_prompt.clone());
+            let ai_rename_enable_multi_page = params
+                .ai_rename_enable_multi_page
+                .unwrap_or(source.ai_rename_enable_multi_page);
+            let ai_rename_enable_collection = params
+                .ai_rename_enable_collection
+                .unwrap_or(source.ai_rename_enable_collection);
+            let ai_rename_enable_bangumi = params
+                .ai_rename_enable_bangumi
+                .unwrap_or(source.ai_rename_enable_bangumi);
+            let ai_rename_rename_parent_dir = params
+                .ai_rename_rename_parent_dir
+                .unwrap_or(source.ai_rename_rename_parent_dir);
+            let filter_option = match params.filter_option.clone() {
+                Some(value) => value.map(serde_json::to_value).transpose()?,
+                None => source.filter_option.clone(),
+            };
+            let response_filter_option = filter_option
+                .clone()
+                .and_then(|value| serde_json::from_value::<FilterOption>(value).ok());
+
+            youtube_source::Entity::update(youtube_source::ActiveModel {
+                id: Unchanged(id),
+                audio_only: Set(audio_only),
+                audio_only_m4a_only: Set(audio_only_m4a_only),
+                flat_folder: Set(flat_folder),
+                download_danmaku: Set(download_danmaku),
+                download_subtitle: Set(download_subtitle),
+                ai_subtitle_language: Set(ai_subtitle_language.clone()),
+                ai_rename: Set(ai_rename),
+                ai_rename_video_prompt: Set(ai_rename_video_prompt.clone()),
+                ai_rename_audio_prompt: Set(ai_rename_audio_prompt.clone()),
+                ai_rename_enable_multi_page: Set(ai_rename_enable_multi_page),
+                ai_rename_enable_collection: Set(ai_rename_enable_collection),
+                ai_rename_enable_bangumi: Set(ai_rename_enable_bangumi),
+                ai_rename_rename_parent_dir: Set(ai_rename_rename_parent_dir),
+                filter_option: Set(filter_option),
+                ..Default::default()
+            })
+            .exec(&txn)
+            .await?;
+
+            crate::api::response::UpdateVideoSourceDownloadOptionsResponse {
+                success: true,
+                source_id: id,
+                source_type: actual_platform.to_string(),
+                collection_aggregate_enabled: false,
+                collection_aggregate_season_number: None,
+                audio_only,
+                audio_only_m4a_only,
+                flat_folder,
+                split_chapters_after_download: false,
+                download_charge_videos: false,
+                download_danmaku,
+                download_subtitle,
+                // 外部源表没有独立的 AI 字幕开关列：自动字幕随 `download_subtitle`
+                // 一起启用，回显字幕开关状态即可，避免前端误显示成可独立配置。
+                download_ai_subtitle: download_subtitle,
+                ai_subtitle_language,
+                ai_rename,
+                ai_rename_video_prompt,
+                ai_rename_audio_prompt,
+                ai_rename_enable_multi_page,
+                ai_rename_enable_collection,
+                ai_rename_enable_bangumi,
+                ai_rename_rename_parent_dir,
+                use_dynamic_api: false,
+                filter_option: response_filter_option,
+                message: format!(
+                    "{} {} 的下载选项已更新",
+                    if actual_platform == "douyin" {
+                        "抖音"
+                    } else {
+                        "YouTube"
+                    },
+                    source.name
+                ),
+            }
+        }
         _ => return Err(anyhow!("不支持的视频源类型: {}", source_type).into()),
     };
 
+    // 只有字幕选项真的变了才复位：接口每次保存都会带上完整选项对象，
+    // 光看 `params` 里是不是 `Some(true)` 会把每一次保存都当成「重新打开字幕」，
+    // 让整个源的字幕被无谓重下。音频开关（audio_only_m4a_only）与字幕无关，不再触发复位。
+    let subtitle_options_changed = match previous_subtitle_options {
+        Some((previous_subtitle, previous_ai_subtitle, previous_language)) => {
+            params.download_subtitle.is_some_and(|value| value != previous_subtitle)
+                || params
+                    .download_ai_subtitle
+                    .is_some_and(|value| value != previous_ai_subtitle)
+                || params.ai_subtitle_language.as_deref().is_some_and(|value| {
+                    ai_subtitle_language_from_request(&Some(value.to_string()), &previous_language) != previous_language
+                })
+        }
+        // 读不到旧值（源已不存在等异常情况）时保守处理：提交了字幕字段就复位。
+        None => params.download_subtitle == Some(true) || params.download_ai_subtitle == Some(true),
+    };
+    let mut subtitle_status_refreshed = false;
+    if subtitle_options_changed {
+        match reset_page_subtitle_statuses(&txn, &source_type, id).await {
+            Ok(changed) if changed > 0 => {
+                info!(
+                    "字幕选项已变更，复位 {} 个分页的字幕子任务状态，等待下一轮重新下载",
+                    changed
+                );
+                subtitle_status_refreshed = true;
+            }
+            Ok(_) => {}
+            // 状态复位失败不应让用户连配置都存不上，只记日志即可
+            Err(err) => warn!("复位字幕子任务状态失败（不影响选项保存）: {:#}", err),
+        }
+    }
+
     txn.commit().await?;
     notify_video_sources_changed();
-    if params.download_charge_videos.is_some() {
+    if params.download_charge_videos.is_some() || subtitle_status_refreshed {
         notify_videos_changed();
     }
     Ok(result)
@@ -8875,12 +10480,14 @@ async fn backfill_submission_by_whitelist_keywords(
     submission_record: &submission::Model,
     whitelist_keywords: &[String],
 ) -> Result<SubmissionWhitelistBackfillStats> {
-    let mut stats = SubmissionWhitelistBackfillStats::default();
-    stats.total_keywords = whitelist_keywords
-        .iter()
-        .map(|k| k.trim())
-        .filter(|k| !k.is_empty())
-        .count();
+    let mut stats = SubmissionWhitelistBackfillStats {
+        total_keywords: whitelist_keywords
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .count(),
+        ..Default::default()
+    };
 
     if stats.total_keywords == 0 {
         return Ok(stats);
@@ -9494,7 +11101,7 @@ pub async fn reset_video_source_path_internal(
                 message: "稍后再看路径重设完成".to_string(),
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             let bangumi = video_source::Entity::find_by_id(id)
                 .one(&txn)
                 .await?
@@ -9505,7 +11112,7 @@ pub async fn reset_video_source_path_internal(
                 // 获取所有相关视频，按新路径规则移动文件
                 let videos = video::Entity::find()
                     .filter(video::Column::SourceId.eq(id))
-                    .filter(video::Column::SourceType.eq(1)) // 番剧类型
+                    .filter(video::Column::SourceType.eq(bili_source_type_code(&source_type).unwrap_or(1)))
                     .all(&txn)
                     .await?;
 
@@ -9555,14 +11162,18 @@ pub async fn reset_video_source_path_internal(
             ResetVideoSourcePathResponse {
                 success: true,
                 source_id: id,
-                source_type: "bangumi".to_string(),
+                source_type: source_type.to_string(),
                 old_path,
                 new_path: request.new_path,
                 moved_files_count,
                 updated_videos_count,
                 cleaned_folders_count,
-                message: format!("番剧 {} 路径重设完成", bangumi.name),
+                message: format!("{} {} 路径重设完成", bili_source_type_label(&source_type), bangumi.name),
             }
+        }
+        // 外部平台（YouTube/抖音/TikTok）复用同一套路径重设流程与响应格式
+        "youtube" | "douyin" | "tiktok" => {
+            crate::youtube::reset_external_source_path_shared(&txn, source_type.as_str(), id, &request).await?
         }
         _ => return Err(anyhow!("不支持的视频源类型: {}", source_type).into()),
     };
@@ -10121,6 +11732,10 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         parallel_download_enabled: config.concurrent_limit.parallel_download.enabled,
         parallel_download_threads: config.concurrent_limit.parallel_download.threads,
         parallel_download_use_aria2: config.concurrent_limit.parallel_download.use_aria2,
+        parallel_download_googlevideo_max_connections: config
+            .concurrent_limit
+            .parallel_download
+            .googlevideo_max_connections,
         // 视频质量设置
         video_max_quality: format!("{:?}", config.filter_option.video_max_quality),
         video_min_quality: format!("{:?}", config.filter_option.video_min_quality),
@@ -10131,6 +11746,7 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         no_dolby_audio: config.filter_option.no_dolby_audio,
         no_hdr: config.filter_option.no_hdr,
         no_hires: config.filter_option.no_hires,
+        prefer_douyin_original: config.filter_option.prefer_douyin_original,
         // 弹幕设置
         danmaku_duration: config.danmaku_option.duration,
         danmaku_font: config.danmaku_option.font.clone(),
@@ -10186,7 +11802,7 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         large_source_playurl_limit: config.submission_risk_control.large_source_playurl_limit,
         large_source_playurl_duration_ms: config.submission_risk_control.large_source_playurl_duration_ms,
         audio_only_use_low_qn_for_playurl: config.submission_risk_control.audio_only_use_low_qn_for_playurl,
-        // UP主投稿源扫描策略
+        // B站合集/收藏夹/投稿源扫描策略
         submission_scan_batch_size: config.submission_scan_strategy.batch_size,
         submission_adaptive_scan: config.submission_scan_strategy.adaptive_enabled,
         submission_adaptive_max_hours: config.submission_scan_strategy.adaptive_max_hours,
@@ -10197,6 +11813,27 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         aria2_health_check_interval: config.aria2_health_check_interval,
         // 多P视频目录结构配置
         multi_page_use_season_structure: config.multi_page_use_season_structure,
+        // 结构变化（如单P变多P）后自动整理已下载分页
+        auto_reorganize_pages: config.auto_reorganize_pages,
+        // 文件名严格清洗
+        filename_strict_cleaning: config.filename_strict_cleaning,
+        paused_scan_platforms: config.paused_scan_platforms.clone(),
+        quick_subscribe_paths: config.quick_subscribe_paths.clone(),
+        download_staging_dir: config
+            .download_staging_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        download_staging_previous_dirs: config
+            .download_staging_previous_dirs
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect(),
+        download_staging_auto_dirs: config
+            .download_staging_auto_dirs
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect(),
         // 合集目录结构配置
         collection_use_season_structure: config.collection_use_season_structure,
         // 番剧目录结构配置
@@ -10207,9 +11844,13 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         collection_quick_subscribe_path: config.collection_quick_subscribe_path.to_string(),
         submission_quick_subscribe_path: config.submission_quick_subscribe_path.to_string(),
         bangumi_quick_subscribe_path: config.bangumi_quick_subscribe_path.to_string(),
+        pugv_quick_subscribe_path: config.pugv_quick_subscribe_path.to_string(),
+        manga_quick_subscribe_path: config.manga_quick_subscribe_path.to_string(),
         // ffmpeg 路径
         ffmpeg_path: config.ffmpeg_path.clone(),
         split_chapters_after_download: config.split_chapters_after_download,
+        proxy: config.proxy.clone(),
+        youtube_proxy: config.youtube_proxy.clone(),
         // B站凭证信息
         credential: {
             let credential = config.credential.load();
@@ -10280,6 +11921,20 @@ fn apply_preview_template(value: Option<String>, target: &mut Cow<'static, str>)
     if let Some(value) = value {
         *target = Cow::Owned(value);
     }
+}
+
+/// 校验命名模板语法（保存前拦截，避免坏模板污染数据库后导致下次启动整体回退）。
+/// 例如 `{{pubtime|%Y-%m-%d}}` 是 Python/Jinja 风格管道写法，本程序不支持；
+/// `{{pubtime}}`/`{{fav_time}}` 的输出格式统一由设置页「时间格式」控制。
+fn ensure_valid_naming_template(label: &str, template: &str) -> Result<(), ApiError> {
+    if template.trim().is_empty() {
+        return Ok(());
+    }
+    crate::config::validate_naming_template_syntax(template).map_err(|error| {
+        ApiError::bad_request(format!(
+            "{label}语法错误，未保存：{error}。提示：{{{{pubtime}}}}/{{{{fav_time}}}} 的日期格式由设置页「时间格式」统一控制，不要在模板中使用 {{{{字段|%Y-%m-%d}}}} 管道写法"
+        ))
+    })
 }
 
 fn config_for_filename_preview(params: FilenamePreviewRequest) -> crate::config::Config {
@@ -10512,11 +12167,10 @@ pub async fn preview_filename_templates(
         .map_err(|err| ApiError::from(InnerApiError::BadRequest(format!("命名模板解析失败: {}", err))))?;
 
     let mut warnings = Vec::new();
-    if preview_config.video_name.contains('/') || preview_config.video_name.contains('\\') {
-        if preview_config.multi_page_name.contains('/') || preview_config.multi_page_name.contains('\\') {
-            warnings
-                .push("视频文件名模板和多P视频文件名模板都包含路径分隔符，保存时会按路径冲突规则处理。".to_string());
-        }
+    if (preview_config.video_name.contains('/') || preview_config.video_name.contains('\\'))
+        && (preview_config.multi_page_name.contains('/') || preview_config.multi_page_name.contains('\\'))
+    {
+        warnings.push("视频文件名模板和多P视频文件名模板都包含路径分隔符，保存时会按路径冲突规则处理。".to_string());
     }
     if template_has_path_separator_outside_handlebars(&preview_config.page_name) {
         warnings.push("单P视频文件名模板包含路径分隔符，当前保存规则不允许这样配置。".to_string());
@@ -10680,6 +12334,234 @@ pub async fn preview_filename_templates(
     Ok(ApiResponse::ok(FilenamePreviewResponse { items, warnings }))
 }
 
+/// 解析并校验「下载暂存目录」参数。
+///
+/// 空字符串表示取消配置（回退为旧行为）；非空值必须是绝对路径，
+/// 相对路径会按进程工作目录解析，可能把中间文件写到容器工作目录或错误磁盘。
+fn parse_download_staging_dir(raw: &str) -> std::result::Result<Option<std::path::PathBuf>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "下载暂存目录必须是绝对路径，例如 /Downloads/.bili-sync-staging，检测到: {trimmed}"
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// 清理暂存残留时最多扫描的根目录数量，避免异常配置放大清理范围。
+const MAX_STAGING_CLEANUP_ROOTS: usize = 32;
+
+/// 清理暂存残留前检查是否有任务在跑；有任务时返回原因，避免边下载边删临时文件。
+fn staging_cleanup_blocked_reason() -> Option<&'static str> {
+    use crate::task::{
+        ADD_TASK_QUEUE, AI_RENAME_HISTORY_TASK_QUEUE, CONFIG_TASK_QUEUE, DELETE_TASK_QUEUE, REFRESH_DANMAKU_TASK_QUEUE,
+        TASK_CONTROLLER, VIDEO_DELETE_TASK_QUEUE,
+    };
+
+    if TASK_CONTROLLER.is_scanning() {
+        return Some("正在扫描或下载中");
+    }
+    if ADD_TASK_QUEUE.is_processing() {
+        return Some("添加视频源任务正在执行中");
+    }
+    if DELETE_TASK_QUEUE.is_processing() {
+        return Some("删除视频源任务正在执行中");
+    }
+    if CONFIG_TASK_QUEUE.is_processing() {
+        return Some("配置更新任务正在执行中");
+    }
+    if VIDEO_DELETE_TASK_QUEUE.is_processing() {
+        return Some("删除视频任务正在执行中");
+    }
+    if REFRESH_DANMAKU_TASK_QUEUE.is_processing() {
+        return Some("刷新弹幕任务正在执行中");
+    }
+    if AI_RENAME_HISTORY_TASK_QUEUE.is_processing() {
+        return Some("AI 重命名历史任务正在执行中");
+    }
+    None
+}
+
+/// 判断某个目录项是否应当被清理跳过（群晖的 `@eaDir` 是缩略图索引，不能动）。
+fn should_skip_staging_cleanup_entry(name: &std::ffi::OsStr) -> bool {
+    name == std::ffi::OsStr::new("@eaDir")
+}
+
+/// 判断路径是否安全地位于暂存根目录内部（根目录本身不删，防止误删挂载点）。
+fn is_staging_cleanup_target(path: &std::path::Path, root: &std::path::Path) -> bool {
+    root.is_absolute() && path != root && path.starts_with(root)
+}
+
+/// 选出本次清理要处理的根目录：当前暂存目录 + 历史暂存目录，去重并限制数量。
+fn staging_cleanup_roots(config: &crate::config::Config) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in config
+        .download_staging_dir
+        .iter()
+        .chain(config.download_staging_previous_dirs.iter())
+        .chain(config.download_staging_auto_dirs.iter())
+    {
+        if !root.is_absolute() || roots.contains(root) {
+            continue;
+        }
+        roots.push(root.clone());
+        if roots.len() == MAX_STAGING_CLEANUP_ROOTS {
+            break;
+        }
+    }
+    roots
+}
+
+/// 从历史暂存目录列表里剔除已经清理过的根目录。
+fn remaining_previous_staging_dirs(previous: &[PathBuf], cleaned: &[PathBuf]) -> Vec<PathBuf> {
+    previous.iter().filter(|dir| !cleaned.contains(*dir)).cloned().collect()
+}
+
+/// 从自动暂存目录列表里剔除已经清理过的根目录。
+fn remaining_auto_staging_dirs(auto: &[PathBuf], cleaned: &[PathBuf]) -> Vec<PathBuf> {
+    auto.iter().filter(|dir| !cleaned.contains(*dir)).cloned().collect()
+}
+
+/// 删除单个暂存根目录下的全部残留文件与空目录，保留根目录本身；返回（删除文件数，释放字节数）。
+async fn clean_staging_root(root: &std::path::Path) -> (usize, u64) {
+    let mut removed_files = 0usize;
+    let mut removed_bytes = 0u64;
+    if !root.is_absolute() {
+        warn!("跳过清理非绝对路径的下载暂存目录: {}", root.display());
+        return (removed_files, removed_bytes);
+    }
+    if !root.exists() {
+        return (removed_files, removed_bytes);
+    }
+
+    let mut pending_dirs: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if should_skip_staging_cleanup_entry(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            if !is_staging_cleanup_target(&path, root) {
+                warn!("跳过疑似越界的暂存残留路径: {}", path.display());
+                continue;
+            }
+            let Ok(metadata) = entry.metadata().await else {
+                continue;
+            };
+            if metadata.is_dir() {
+                pending_dirs.push(path.clone());
+                stack.push(path);
+            } else if metadata.is_file() {
+                match tokio::fs::remove_file(&path).await {
+                    Ok(()) => {
+                        removed_files += 1;
+                        removed_bytes += metadata.len();
+                    }
+                    Err(error) => warn!("删除暂存残留文件失败: {}: {}", path.display(), error),
+                }
+            }
+        }
+    }
+    for dir in pending_dirs.into_iter().rev() {
+        if let Err(error) = tokio::fs::remove_dir(&dir).await {
+            debug!("暂存残留目录未能删除（可能非空）: {}: {}", dir.display(), error);
+        }
+    }
+    if let Err(error) = tokio::fs::create_dir_all(root).await {
+        warn!("清理后重建下载暂存目录失败: {}: {}", root.display(), error);
+    }
+    (removed_files, removed_bytes)
+}
+
+/// 清理下载暂存残留（当前暂存目录 + 历史暂存目录下的文件与空目录，根目录保留）。
+#[utoipa::path(
+    post,
+    path = "/api/config/cleanup-staging",
+    responses(
+        (status = 200, description = "清理成功", body = crate::api::response::StagingCleanupResponse),
+        (status = 409, description = "有任务正在执行", body = String),
+        (status = 500, description = "服务器内部错误", body = String)
+    )
+)]
+pub async fn cleanup_staging_residue(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+) -> Result<ApiResponse<crate::api::response::StagingCleanupResponse>, ApiError> {
+    if let Some(reason) = staging_cleanup_blocked_reason() {
+        return Err(ApiError::conflict(format!(
+            "{}，请等任务结束后再清理下载暂存残留",
+            reason
+        )));
+    }
+
+    let config = crate::config::reload_config();
+    let roots = staging_cleanup_roots(&config);
+    let mut removed_files = 0usize;
+    let mut removed_bytes = 0u64;
+    let mut cleaned_roots: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        let (root_files, root_bytes) = clean_staging_root(root).await;
+        if root_files == 0 && root_bytes == 0 {
+            continue;
+        }
+        info!(
+            "已清理下载暂存根目录 {}：{} 个文件，释放 {:.2} MB",
+            root.display(),
+            root_files,
+            root_bytes as f64 / 1_048_576.0
+        );
+        removed_files += root_files;
+        removed_bytes += root_bytes;
+        cleaned_roots.push(root.clone());
+    }
+
+    if !cleaned_roots.is_empty() {
+        let previous_dirs = remaining_previous_staging_dirs(&config.download_staging_previous_dirs, &cleaned_roots);
+        let auto_dirs = remaining_auto_staging_dirs(&config.download_staging_auto_dirs, &cleaned_roots);
+        let manager = crate::config::ConfigManager::new(db.as_ref().clone());
+        let mut persisted = false;
+        if previous_dirs != config.download_staging_previous_dirs {
+            match manager
+                .update_config_item("download_staging_previous_dirs", serde_json::to_value(&previous_dirs)?)
+                .await
+            {
+                Ok(()) => persisted = true,
+                Err(error) => warn!("清理暂存残留后更新历史暂存目录记录失败: {:#}", error),
+            }
+        }
+        if auto_dirs != config.download_staging_auto_dirs {
+            match manager
+                .update_config_item("download_staging_auto_dirs", serde_json::to_value(&auto_dirs)?)
+                .await
+            {
+                Ok(()) => persisted = true,
+                Err(error) => warn!("清理暂存残留后更新自动暂存目录记录失败: {:#}", error),
+            }
+        }
+        if persisted {
+            if let Err(error) = crate::config::reload_config_bundle().await {
+                warn!("清理暂存残留后重新加载配置失败: {:#}", error);
+            }
+        }
+    }
+
+    Ok(ApiResponse::ok(crate::api::response::StagingCleanupResponse {
+        removed_files,
+        removed_bytes,
+        cleaned_roots: cleaned_roots
+            .iter()
+            .map(|root| root.to_string_lossy().to_string())
+            .collect(),
+    }))
+}
+
 /// 更新配置
 #[utoipa::path(
     put,
@@ -10695,6 +12577,13 @@ pub async fn update_config(
     Extension(db): Extension<Arc<DatabaseConnection>>,
     axum::Json(params): axum::Json<crate::api::request::UpdateConfigRequest>,
 ) -> Result<ApiResponse<crate::api::response::UpdateConfigResponse>, ApiError> {
+    // 先校验下载暂存目录，非法值直接拒绝，不进入排队/落库
+    if let Some(staging_dir) = params.download_staging_dir.as_deref() {
+        if let Err(message) = parse_download_staging_dir(staging_dir) {
+            return Err(ApiError::bad_request(message));
+        }
+    }
+
     // 检查是否正在扫描
     if crate::task::is_scanning() {
         // 正在扫描，将更新配置任务加入队列
@@ -10715,6 +12604,7 @@ pub async fn update_config(
             parallel_download_enabled: params.parallel_download_enabled,
             parallel_download_threads: params.parallel_download_threads,
             parallel_download_use_aria2: params.parallel_download_use_aria2,
+            parallel_download_googlevideo_max_connections: params.parallel_download_googlevideo_max_connections,
             // 视频质量设置
             video_max_quality: params.video_max_quality.clone(),
             video_min_quality: params.video_min_quality.clone(),
@@ -10725,6 +12615,7 @@ pub async fn update_config(
             no_dolby_audio: params.no_dolby_audio,
             no_hdr: params.no_hdr,
             no_hires: params.no_hires,
+            prefer_douyin_original: params.prefer_douyin_original,
             // 弹幕设置
             danmaku_duration: params.danmaku_duration,
             danmaku_font: params.danmaku_font.clone(),
@@ -10778,12 +12669,19 @@ pub async fn update_config(
             large_source_playurl_limit: params.large_source_playurl_limit,
             large_source_playurl_duration_ms: params.large_source_playurl_duration_ms,
             audio_only_use_low_qn_for_playurl: params.audio_only_use_low_qn_for_playurl,
-            // UP主投稿源扫描策略
+            // B站合集/收藏夹/投稿源扫描策略
             submission_scan_batch_size: params.submission_scan_batch_size,
             submission_adaptive_scan: params.submission_adaptive_scan,
             submission_adaptive_max_hours: params.submission_adaptive_max_hours,
             // 多P视频目录结构配置
             multi_page_use_season_structure: params.multi_page_use_season_structure,
+            // 结构变化（如单P变多P）后自动整理已下载分页
+            auto_reorganize_pages: params.auto_reorganize_pages,
+            // 文件名严格清洗
+            filename_strict_cleaning: params.filename_strict_cleaning,
+            paused_scan_platforms: params.paused_scan_platforms.clone(),
+            quick_subscribe_paths: params.quick_subscribe_paths.clone(),
+            download_staging_dir: params.download_staging_dir.clone(),
             // 合集目录结构配置
             collection_use_season_structure: params.collection_use_season_structure,
             // 番剧目录结构配置
@@ -10794,9 +12692,13 @@ pub async fn update_config(
             collection_quick_subscribe_path: params.collection_quick_subscribe_path.clone(),
             submission_quick_subscribe_path: params.submission_quick_subscribe_path.clone(),
             bangumi_quick_subscribe_path: params.bangumi_quick_subscribe_path.clone(),
+            pugv_quick_subscribe_path: params.pugv_quick_subscribe_path.clone(),
+            manga_quick_subscribe_path: params.manga_quick_subscribe_path.clone(),
             // ffmpeg 路径
             ffmpeg_path: params.ffmpeg_path.clone(),
             split_chapters_after_download: params.split_chapters_after_download,
+            proxy: params.proxy.clone(),
+            youtube_proxy: params.youtube_proxy.clone(),
             ai_rename_rename_parent_dir: params.ai_rename_rename_parent_dir,
             task_id: task_id.clone(),
         };
@@ -10838,6 +12740,7 @@ fn config_update_field_display_name(field: &str) -> String {
         "parallel_download_enabled" => Some("多线程下载开关"),
         "parallel_download_threads" => Some("下载线程数"),
         "parallel_download_use_aria2" => Some("优先使用aria2"),
+        "parallel_download_googlevideo_max_connections" => Some("YouTube 单文件连接数"),
         "video_max_quality" => Some("视频最高画质"),
         "video_min_quality" => Some("视频最低画质"),
         "audio_max_quality" => Some("音频最高音质"),
@@ -10847,6 +12750,7 @@ fn config_update_field_display_name(field: &str) -> String {
         "no_dolby_audio" => Some("禁用杜比全景声"),
         "no_hdr" => Some("禁用HDR"),
         "no_hires" => Some("禁用Hi-Res"),
+        "prefer_douyin_original" => Some("优先使用抖音高码率原画"),
         "danmaku_duration" => Some("弹幕持续时间"),
         "danmaku_font" => Some("弹幕字体"),
         "danmaku_font_size" => Some("弹幕字号"),
@@ -10902,10 +12806,17 @@ fn config_update_field_display_name(field: &str) -> String {
         "large_source_playurl_limit" => Some("大源playurl请求限制"),
         "large_source_playurl_duration_ms" => Some("大源playurl限制窗口"),
         "audio_only_use_low_qn_for_playurl" => Some("音频源低清晰度取流"),
-        "submission_scan_batch_size" => Some("投稿每轮扫描上限"),
-        "submission_adaptive_scan" => Some("投稿自适应扫描开关"),
-        "submission_adaptive_max_hours" => Some("投稿自适应最大间隔"),
+        "submission_scan_batch_size" => Some("B站源每轮扫描上限"),
+        "submission_adaptive_scan" => Some("B站源自适应扫描开关"),
+        "submission_adaptive_max_hours" => Some("B站源自适应最大间隔"),
         "multi_page_use_season_structure" => Some("多P使用Season目录"),
+        "auto_reorganize_pages" => Some("结构变化时自动整理已下载分页"),
+        "filename_strict_cleaning" => Some("文件名严格清洗"),
+        "paused_scan_platforms" => Some("暂停监控的平台"),
+        "quick_subscribe_paths" => Some("快捷订阅路径模板"),
+        "download_staging_dir" => Some("下载暂存目录"),
+        "download_staging_previous_dirs" => Some("历史下载暂存目录"),
+        "download_staging_auto_dirs" => Some("自动下载暂存目录"),
         "collection_use_season_structure" => Some("合集使用Season目录"),
         "bangumi_use_season_structure" => Some("番剧使用Season目录"),
         "upper_path" => Some("UP头像缓存路径"),
@@ -10913,8 +12824,11 @@ fn config_update_field_display_name(field: &str) -> String {
         "collection_quick_subscribe_path" => Some("合集快捷订阅路径模板"),
         "submission_quick_subscribe_path" => Some("UP主投稿快捷订阅路径模板"),
         "bangumi_quick_subscribe_path" => Some("番剧快捷订阅路径模板"),
+        "pugv_quick_subscribe_path" => Some("课程快捷订阅路径模板"),
+        "manga_quick_subscribe_path" => Some("漫画快捷订阅路径模板"),
         "ffmpeg_path" => Some("ffmpeg路径"),
         "split_chapters_after_download" => Some("下载后按章节切分"),
+        "youtube_proxy" => Some("YouTube专用代理"),
         "bind_address" => Some("服务监听地址"),
         "risk_control.enabled" => Some("风控验证开关"),
         "risk_control.mode" => Some("风控验证模式"),
@@ -10978,7 +12892,10 @@ fn sync_nfo_time_type(
 
 #[cfg(test)]
 mod config_update_tests {
-    use super::{nfo_time_type_response_value, should_reset_nfo_tasks, sync_nfo_time_type};
+    use super::{
+        clamp_parallel_download_googlevideo_max_connections, clamp_parallel_download_threads,
+        nfo_time_type_response_value, should_reset_nfo_tasks, sync_nfo_time_type,
+    };
     use crate::config::{Config, NFOTimeType};
 
     #[test]
@@ -11000,8 +12917,10 @@ mod config_update_tests {
 
     #[test]
     fn sync_nfo_time_type_updates_legacy_and_effective_config() {
-        let mut config = Config::default();
-        config.nfo_time_type = NFOTimeType::PubTime;
+        let mut config = Config {
+            nfo_time_type: NFOTimeType::PubTime,
+            ..Default::default()
+        };
         config.nfo_config.time_type = NFOTimeType::FavTime;
         let mut updated_fields = Vec::new();
 
@@ -11013,9 +12932,27 @@ mod config_update_tests {
     }
 
     #[test]
+    fn parallel_download_threads_are_clamped_to_1_32() {
+        assert_eq!(clamp_parallel_download_threads(0), 1);
+        assert_eq!(clamp_parallel_download_threads(33), 32);
+        assert_eq!(clamp_parallel_download_threads(100), 32);
+        assert_eq!(clamp_parallel_download_threads(16), 16);
+    }
+
+    #[test]
+    fn parallel_download_googlevideo_connections_are_clamped_to_1_32() {
+        assert_eq!(clamp_parallel_download_googlevideo_max_connections(0), 1);
+        assert_eq!(clamp_parallel_download_googlevideo_max_connections(33), 32);
+        assert_eq!(clamp_parallel_download_googlevideo_max_connections(100), 32);
+        assert_eq!(clamp_parallel_download_googlevideo_max_connections(16), 16);
+    }
+
+    #[test]
     fn sync_nfo_time_type_skips_when_both_values_match() {
-        let mut config = Config::default();
-        config.nfo_time_type = NFOTimeType::PubTime;
+        let mut config = Config {
+            nfo_time_type: NFOTimeType::PubTime,
+            ..Default::default()
+        };
         config.nfo_config.time_type = NFOTimeType::PubTime;
         let mut updated_fields = Vec::new();
 
@@ -11023,6 +12960,135 @@ mod config_update_tests {
 
         assert!(updated_fields.is_empty());
     }
+
+    #[test]
+    fn auto_reorganize_pages_defaults_to_enabled() {
+        assert!(Config::default().auto_reorganize_pages);
+    }
+
+    #[test]
+    fn update_config_request_parses_auto_reorganize_pages() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let false_json = r#"{"auto_reorganize_pages": false}"#;
+        let true_json = r#"{"auto_reorganize_pages": true}"#;
+
+        let disabled: UpdateConfigRequest = serde_json::from_str(false_json).expect("应能解析 false");
+        assert_eq!(disabled.auto_reorganize_pages, Some(false));
+
+        let enabled: UpdateConfigRequest = serde_json::from_str(true_json).expect("应能解析 true");
+        assert_eq!(enabled.auto_reorganize_pages, Some(true));
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert_eq!(absent.auto_reorganize_pages, None);
+    }
+
+    #[test]
+    fn filename_strict_cleaning_defaults_to_enabled() {
+        assert!(Config::default().filename_strict_cleaning);
+    }
+
+    #[test]
+    fn update_config_request_parses_filename_strict_cleaning() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let disabled: UpdateConfigRequest =
+            serde_json::from_str(r#"{"filename_strict_cleaning": false}"#).expect("应能解析 false");
+        assert_eq!(disabled.filename_strict_cleaning, Some(false));
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert_eq!(absent.filename_strict_cleaning, None);
+    }
+
+    /// PUT 语义：字段缺省 = 不改；显式空 map = 清空（不能回退成旧字段 seed 的值）。
+    #[test]
+    fn update_config_request_quick_subscribe_paths_distinguishes_absent_and_empty() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert!(absent.quick_subscribe_paths.is_none());
+
+        let cleared: UpdateConfigRequest =
+            serde_json::from_str(r#"{"quick_subscribe_paths": {}}"#).expect("空 map 应能解析");
+        let cleared = cleared.quick_subscribe_paths.expect("显式空 map 应是 Some");
+        assert!(cleared.is_empty());
+
+        let written: UpdateConfigRequest =
+            serde_json::from_str(r#"{"quick_subscribe_paths": {"youtube:channel": "YouTube/{{name}}"}}"#)
+                .expect("模板映射应能解析");
+        let written = written.quick_subscribe_paths.expect("应解析出映射");
+        assert_eq!(
+            written.get("youtube:channel").map(String::as_str),
+            Some("YouTube/{{name}}")
+        );
+    }
+
+    #[test]
+    fn update_config_request_parses_paused_scan_platforms() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let paused: UpdateConfigRequest =
+            serde_json::from_str(r#"{"paused_scan_platforms": ["youtube", "douyin"]}"#).expect("应能解析暂停平台列表");
+        assert_eq!(
+            paused.paused_scan_platforms,
+            Some(vec!["youtube".to_string(), "douyin".to_string()])
+        );
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert_eq!(absent.paused_scan_platforms, None);
+    }
+
+    #[test]
+    fn download_staging_dir_defaults_to_none() {
+        assert!(Config::default().download_staging_dir.is_none());
+    }
+
+    #[test]
+    fn update_config_request_parses_download_staging_dir() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let configured_json = r#"{"download_staging_dir":"/mnt/staging"}"#;
+        let cleared_json = r#"{"download_staging_dir":""}"#;
+
+        let configured: UpdateConfigRequest = serde_json::from_str(configured_json).expect("应能解析暂存目录");
+        assert_eq!(configured.download_staging_dir.as_deref(), Some("/mnt/staging"));
+
+        let cleared: UpdateConfigRequest = serde_json::from_str(cleared_json).expect("应能解析空字符串");
+        assert_eq!(cleared.download_staging_dir.as_deref(), Some(""));
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert_eq!(absent.download_staging_dir, None);
+    }
+
+    #[test]
+    fn parse_download_staging_dir_rejects_relative_path() {
+        let message = super::parse_download_staging_dir("rel/stage").expect_err("相对路径必须被拒绝");
+        assert!(message.contains("绝对路径"), "错误信息应提示需要绝对路径: {message}");
+    }
+
+    #[test]
+    fn parse_download_staging_dir_accepts_absolute_path() {
+        let path = super::parse_download_staging_dir(" /mnt/staging ").expect("绝对路径应通过");
+        assert_eq!(path, Some(std::path::PathBuf::from("/mnt/staging")));
+    }
+
+    #[test]
+    fn parse_download_staging_dir_treats_blank_as_disabled() {
+        assert_eq!(
+            super::parse_download_staging_dir("   ").expect("空字符串应视为未配置"),
+            None
+        );
+    }
+}
+
+/// 下载线程数硬校验：前端 `max="16"` 只是提示，接口可以绕过，后端统一收敛到 1..=32。
+fn clamp_parallel_download_threads(threads: usize) -> usize {
+    threads.clamp(1, 32)
+}
+
+/// YouTube/GoogleVideo 单文件连接数硬校验：与下载线程数一样收敛到 1..=32。
+fn clamp_parallel_download_googlevideo_max_connections(connections: usize) -> usize {
+    connections.clamp(1, 32)
 }
 
 pub async fn update_config_internal(
@@ -11100,10 +13166,13 @@ pub async fn update_config_internal(
     let original_collection_quick_subscribe_path = config.collection_quick_subscribe_path.clone();
     let original_submission_quick_subscribe_path = config.submission_quick_subscribe_path.clone();
     let original_bangumi_quick_subscribe_path = config.bangumi_quick_subscribe_path.clone();
+    let original_pugv_quick_subscribe_path = config.pugv_quick_subscribe_path.clone();
+    let original_manga_quick_subscribe_path = config.manga_quick_subscribe_path.clone();
     let original_danmaku_update_enabled = config.danmaku_update_policy.enabled;
 
     // 更新配置字段
     if let Some(video_name) = params.video_name {
+        ensure_valid_naming_template("视频文件名模板", &video_name)?;
         let normalized_video_name = if video_name.trim().is_empty() {
             default_config.video_name.clone()
         } else {
@@ -11116,6 +13185,7 @@ pub async fn update_config_internal(
     }
 
     if let Some(page_name) = params.page_name {
+        ensure_valid_naming_template("单P文件名模板", &page_name)?;
         let normalized_page_name = if page_name.trim().is_empty() {
             default_config.page_name.clone()
         } else {
@@ -11128,6 +13198,7 @@ pub async fn update_config_internal(
     }
 
     if let Some(multi_page_name) = params.multi_page_name {
+        ensure_valid_naming_template("多P文件名模板", &multi_page_name)?;
         let normalized_multi_page_name = if multi_page_name.trim().is_empty() {
             default_config.multi_page_name.clone()
         } else {
@@ -11140,6 +13211,7 @@ pub async fn update_config_internal(
     }
 
     if let Some(folder_structure) = params.folder_structure {
+        ensure_valid_naming_template("文件夹结构模板", &folder_structure)?;
         let normalized_folder_structure = if folder_structure.trim().is_empty() {
             default_config.folder_structure.clone()
         } else {
@@ -11188,6 +13260,7 @@ pub async fn update_config_internal(
         if has_path_separator_outside_handlebars(trimmed) {
             return Err(anyhow!("合集统一模式命名模板不应包含路径分隔符 / 或 \\").into());
         }
+        ensure_valid_naming_template("合集统一模式命名模板", trimmed)?;
         let normalized_collection_unified_name = if trimmed.is_empty() {
             default_config.collection_unified_name.clone()
         } else {
@@ -11231,6 +13304,22 @@ pub async fn update_config_internal(
         }
     }
 
+    if let Some(pugv_quick_subscribe_path) = params.pugv_quick_subscribe_path {
+        let trimmed = pugv_quick_subscribe_path.trim();
+        if trimmed != original_pugv_quick_subscribe_path.as_ref() {
+            config.pugv_quick_subscribe_path = Cow::Owned(trimmed.to_string());
+            updated_fields.push("pugv_quick_subscribe_path");
+        }
+    }
+
+    if let Some(manga_quick_subscribe_path) = params.manga_quick_subscribe_path {
+        let trimmed = manga_quick_subscribe_path.trim();
+        if trimmed != original_manga_quick_subscribe_path.as_ref() {
+            config.manga_quick_subscribe_path = Cow::Owned(trimmed.to_string());
+            updated_fields.push("manga_quick_subscribe_path");
+        }
+    }
+
     if let Some(time_format) = params.time_format {
         let normalized_time_format = if time_format.trim().is_empty() {
             default_config.time_format.clone()
@@ -11247,6 +13336,29 @@ pub async fn update_config_internal(
         if interval > 0 && interval != config.interval {
             config.interval = interval;
             updated_fields.push("interval");
+        }
+    }
+
+    // 外源网络代理：新配置写入 proxy，旧 youtube_proxy 参数仍兼容并迁移到 proxy。
+    if let Some(proxy) = params.proxy.as_deref().or(params.youtube_proxy.as_deref()) {
+        let proxy = proxy.trim().to_string();
+        if !proxy.is_empty() {
+            let parsed = reqwest::Url::parse(&proxy).map_err(|_| {
+                ApiError::from(anyhow!(
+                    "网络代理地址无效，请使用 http://、https://、socks5:// 或 socks5h:// 开头的完整地址"
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") || parsed.host_str().is_none() {
+                return Err(anyhow!(
+                    "网络代理地址无效，请使用 http://、https://、socks5:// 或 socks5h:// 开头的完整地址"
+                )
+                .into());
+            }
+            reqwest::Proxy::all(&proxy).map_err(|error| ApiError::from(anyhow!("网络代理地址无效：{error}")))?;
+        }
+        if proxy != config.proxy {
+            config.proxy = proxy;
+            updated_fields.push("proxy");
         }
     }
 
@@ -11268,6 +13380,7 @@ pub async fn update_config_internal(
     }
 
     if let Some(bangumi_name) = params.bangumi_name {
+        ensure_valid_naming_template("番剧文件名模板", &bangumi_name)?;
         let normalized_bangumi_name = if bangumi_name.trim().is_empty() {
             default_config.bangumi_name.clone()
         } else {
@@ -11280,6 +13393,7 @@ pub async fn update_config_internal(
     }
 
     if let Some(bangumi_folder_name) = params.bangumi_folder_name {
+        ensure_valid_naming_template("番剧文件夹模板", &bangumi_folder_name)?;
         let normalized_bangumi_folder_name = if bangumi_folder_name.trim().is_empty() {
             default_config.bangumi_folder_name.clone()
         } else {
@@ -11300,7 +13414,8 @@ pub async fn update_config_internal(
     }
 
     if let Some(threads) = params.parallel_download_threads {
-        if threads > 0 && threads != config.concurrent_limit.parallel_download.threads {
+        let threads = clamp_parallel_download_threads(threads);
+        if threads != config.concurrent_limit.parallel_download.threads {
             config.concurrent_limit.parallel_download.threads = threads;
             updated_fields.push("parallel_download_threads");
         }
@@ -11310,6 +13425,14 @@ pub async fn update_config_internal(
         if use_aria2 != config.concurrent_limit.parallel_download.use_aria2 {
             config.concurrent_limit.parallel_download.use_aria2 = use_aria2;
             updated_fields.push("parallel_download_use_aria2");
+        }
+    }
+
+    if let Some(max_connections) = params.parallel_download_googlevideo_max_connections {
+        let max_connections = clamp_parallel_download_googlevideo_max_connections(max_connections);
+        if max_connections != config.concurrent_limit.parallel_download.googlevideo_max_connections {
+            config.concurrent_limit.parallel_download.googlevideo_max_connections = max_connections;
+            updated_fields.push("parallel_download_googlevideo_max_connections");
         }
     }
 
@@ -11393,6 +13516,13 @@ pub async fn update_config_internal(
         if no_hires != config.filter_option.no_hires {
             config.filter_option.no_hires = no_hires;
             updated_fields.push("no_hires");
+        }
+    }
+
+    if let Some(prefer_douyin_original) = params.prefer_douyin_original {
+        if prefer_douyin_original != config.filter_option.prefer_douyin_original {
+            config.filter_option.prefer_douyin_original = prefer_douyin_original;
+            updated_fields.push("prefer_douyin_original");
         }
     }
 
@@ -11851,7 +13981,7 @@ pub async fn update_config_internal(
         }
     }
 
-    // UP主投稿源扫描策略
+    // B站合集/收藏夹/投稿源扫描策略
     if let Some(size) = params.submission_scan_batch_size {
         if size != config.submission_scan_strategy.batch_size {
             config.submission_scan_strategy.batch_size = size;
@@ -11882,6 +14012,83 @@ pub async fn update_config_internal(
         if use_season_structure != config.multi_page_use_season_structure {
             config.multi_page_use_season_structure = use_season_structure;
             updated_fields.push("multi_page_use_season_structure");
+        }
+    }
+
+    // 结构变化（如单P变多P）后是否自动把已下载分页迁入 Season 结构
+    if let Some(enabled) = params.auto_reorganize_pages {
+        if enabled != config.auto_reorganize_pages {
+            config.auto_reorganize_pages = enabled;
+            updated_fields.push("auto_reorganize_pages");
+        }
+    }
+    // 文件名严格清洗开关
+    if let Some(enabled) = params.filename_strict_cleaning {
+        if enabled != config.filename_strict_cleaning {
+            config.filename_strict_cleaning = enabled;
+            updated_fields.push("filename_strict_cleaning");
+        }
+    }
+    // 暂停自动监控的平台
+    if let Some(platforms) = params.paused_scan_platforms.as_ref() {
+        let normalized = crate::config::normalize_paused_scan_platforms(platforms);
+        if normalized != config.paused_scan_platforms {
+            config.paused_scan_platforms = normalized;
+            updated_fields.push("paused_scan_platforms");
+        }
+    }
+    // 「平台 × 订阅类型」快捷订阅路径模板（缺省=不改；显式空 map=清空）
+    if let Some(paths) = params.quick_subscribe_paths.as_ref() {
+        let normalized = crate::config::normalize_quick_subscribe_paths(paths);
+        if normalized != config.quick_subscribe_paths {
+            config.quick_subscribe_paths = normalized;
+            updated_fields.push("quick_subscribe_paths");
+        }
+        // 旧版 6 个固定字段始终镜像映射里的 bilibili 值（缺失写空串）：这样用户清空映射后
+        // 重新加载不会被 legacy seed 填回来，老前端读旧字段也能拿到同样的值。
+        let current = config.quick_subscribe_paths.clone();
+        let mirrored = |source_type: &str| -> String {
+            current
+                .get(&format!("bilibili:{source_type}"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let replacements = [
+            ("favorite", "favorite_quick_subscribe_path", mirrored("favorite")),
+            ("collection", "collection_quick_subscribe_path", mirrored("collection")),
+            ("submission", "submission_quick_subscribe_path", mirrored("submission")),
+            ("bangumi", "bangumi_quick_subscribe_path", mirrored("bangumi")),
+            ("pugv", "pugv_quick_subscribe_path", mirrored("pugv")),
+            ("manga", "manga_quick_subscribe_path", mirrored("manga")),
+        ];
+        for (source_type, field_name, value) in replacements {
+            let slot = match source_type {
+                "favorite" => &mut config.favorite_quick_subscribe_path,
+                "collection" => &mut config.collection_quick_subscribe_path,
+                "submission" => &mut config.submission_quick_subscribe_path,
+                "bangumi" => &mut config.bangumi_quick_subscribe_path,
+                "pugv" => &mut config.pugv_quick_subscribe_path,
+                _ => &mut config.manga_quick_subscribe_path,
+            };
+            if slot.as_ref() != value.as_str() {
+                *slot = Cow::Owned(value);
+                updated_fields.push(field_name);
+            }
+        }
+    }
+    // 下载暂存目录：留空字符串表示恢复为「与目标目录相同」
+    if let Some(staging_dir) = params.download_staging_dir {
+        let new_staging_dir = parse_download_staging_dir(&staging_dir).map_err(ApiError::bad_request)?;
+        if new_staging_dir != config.download_staging_dir {
+            if let Some(previous_dir) = config.download_staging_dir.clone() {
+                crate::config::remember_previous_download_staging_dir(
+                    &mut config.download_staging_previous_dirs,
+                    previous_dir,
+                );
+                updated_fields.push("download_staging_previous_dirs");
+            }
+            config.download_staging_dir = new_staging_dir;
+            updated_fields.push("download_staging_dir");
         }
     }
 
@@ -12010,16 +14217,18 @@ pub async fn update_config_internal(
             match service.as_str() {
                 "2captcha" | "anticaptcha" => {
                     // 如果auto_solve配置不存在，创建一个新的
-                    if config.risk_control.auto_solve.is_none() {
+                    if let Some(auto_solve) = config.risk_control.auto_solve.as_mut() {
+                        if auto_solve.service != service {
+                            auto_solve.service = service;
+                            updated_fields.push("risk_control.auto_solve.service");
+                        }
+                    } else {
                         config.risk_control.auto_solve = Some(crate::config::AutoSolveConfig {
                             service: service.clone(),
                             api_key: String::new(),
                             max_retries: 3,
                             solve_timeout: 120,
                         });
-                        updated_fields.push("risk_control.auto_solve.service");
-                    } else if config.risk_control.auto_solve.as_ref().unwrap().service != service {
-                        config.risk_control.auto_solve.as_mut().unwrap().service = service;
                         updated_fields.push("risk_control.auto_solve.service");
                     }
                 }
@@ -12032,19 +14241,19 @@ pub async fn update_config_internal(
 
     if let Some(api_key) = params.risk_control_auto_solve_api_key {
         let normalized_api_key = api_key.trim().to_string();
-        if config.risk_control.auto_solve.is_none() {
-            if !normalized_api_key.is_empty() {
-                // 如果auto_solve配置不存在，创建一个新的
-                config.risk_control.auto_solve = Some(crate::config::AutoSolveConfig {
-                    service: "2captcha".to_string(),
-                    api_key: normalized_api_key.clone(),
-                    max_retries: 3,
-                    solve_timeout: 120,
-                });
+        if let Some(auto_solve) = config.risk_control.auto_solve.as_mut() {
+            if auto_solve.api_key != normalized_api_key {
+                auto_solve.api_key = normalized_api_key;
                 updated_fields.push("risk_control.auto_solve.api_key");
             }
-        } else if config.risk_control.auto_solve.as_ref().unwrap().api_key != normalized_api_key {
-            config.risk_control.auto_solve.as_mut().unwrap().api_key = normalized_api_key;
+        } else if !normalized_api_key.is_empty() {
+            // 如果auto_solve配置不存在，创建一个新的
+            config.risk_control.auto_solve = Some(crate::config::AutoSolveConfig {
+                service: "2captcha".to_string(),
+                api_key: normalized_api_key.clone(),
+                max_retries: 3,
+                solve_timeout: 120,
+            });
             updated_fields.push("risk_control.auto_solve.api_key");
         }
     }
@@ -12052,16 +14261,18 @@ pub async fn update_config_internal(
     if let Some(max_retries) = params.risk_control_auto_solve_max_retries {
         if (1..=10).contains(&max_retries) {
             // 如果auto_solve配置不存在，创建一个新的
-            if config.risk_control.auto_solve.is_none() {
+            if let Some(auto_solve) = config.risk_control.auto_solve.as_mut() {
+                if auto_solve.max_retries != max_retries {
+                    auto_solve.max_retries = max_retries;
+                    updated_fields.push("risk_control.auto_solve.max_retries");
+                }
+            } else {
                 config.risk_control.auto_solve = Some(crate::config::AutoSolveConfig {
                     service: "2captcha".to_string(),
                     api_key: String::new(),
                     max_retries,
                     solve_timeout: 120,
                 });
-                updated_fields.push("risk_control.auto_solve.max_retries");
-            } else if config.risk_control.auto_solve.as_ref().unwrap().max_retries != max_retries {
-                config.risk_control.auto_solve.as_mut().unwrap().max_retries = max_retries;
                 updated_fields.push("risk_control.auto_solve.max_retries");
             }
         }
@@ -12070,16 +14281,18 @@ pub async fn update_config_internal(
     if let Some(solve_timeout) = params.risk_control_auto_solve_timeout {
         if (30..=300).contains(&solve_timeout) {
             // 如果auto_solve配置不存在，创建一个新的
-            if config.risk_control.auto_solve.is_none() {
+            if let Some(auto_solve) = config.risk_control.auto_solve.as_mut() {
+                if auto_solve.solve_timeout != solve_timeout {
+                    auto_solve.solve_timeout = solve_timeout;
+                    updated_fields.push("risk_control.auto_solve.solve_timeout");
+                }
+            } else {
                 config.risk_control.auto_solve = Some(crate::config::AutoSolveConfig {
                     service: "2captcha".to_string(),
                     api_key: String::new(),
                     max_retries: 3,
                     solve_timeout,
                 });
-                updated_fields.push("risk_control.auto_solve.solve_timeout");
-            } else if config.risk_control.auto_solve.as_ref().unwrap().solve_timeout != solve_timeout {
-                config.risk_control.auto_solve.as_mut().unwrap().solve_timeout = solve_timeout;
                 updated_fields.push("risk_control.auto_solve.solve_timeout");
             }
         }
@@ -12309,6 +14522,22 @@ pub async fn update_config_internal(
                         )
                         .await
                 }
+                "pugv_quick_subscribe_path" => {
+                    manager
+                        .update_config_item(
+                            "pugv_quick_subscribe_path",
+                            serde_json::to_value(&config.pugv_quick_subscribe_path)?,
+                        )
+                        .await
+                }
+                "manga_quick_subscribe_path" => {
+                    manager
+                        .update_config_item(
+                            "manga_quick_subscribe_path",
+                            serde_json::to_value(&config.manga_quick_subscribe_path)?,
+                        )
+                        .await
+                }
                 "time_format" => {
                     manager
                         .update_config_item("time_format", serde_json::to_value(&config.time_format)?)
@@ -12348,6 +14577,16 @@ pub async fn update_config_internal(
                             "split_chapters_after_download",
                             serde_json::to_value(config.split_chapters_after_download)?,
                         )
+                        .await
+                }
+                "proxy" => {
+                    manager
+                        .update_config_item("proxy", serde_json::to_value(&config.proxy)?)
+                        .await
+                }
+                "youtube_proxy" => {
+                    manager
+                        .update_config_item("youtube_proxy", serde_json::to_value(&config.youtube_proxy)?)
                         .await
                 }
                 "bind_address" => {
@@ -12408,6 +14647,7 @@ pub async fn update_config_internal(
                 | "parallel_download_enabled"
                 | "parallel_download_threads"
                 | "parallel_download_use_aria2"
+                | "parallel_download_googlevideo_max_connections"
                 | "concurrent_video"
                 | "concurrent_page" => {
                     manager
@@ -12457,8 +14697,16 @@ pub async fn update_config_internal(
                         .await
                 }
                 // 处理视频质量相关字段
-                "video_max_quality" | "video_min_quality" | "audio_max_quality" | "audio_min_quality" | "codecs"
-                | "no_dolby_video" | "no_dolby_audio" | "no_hdr" | "no_hires" => {
+                "video_max_quality"
+                | "video_min_quality"
+                | "audio_max_quality"
+                | "audio_min_quality"
+                | "codecs"
+                | "no_dolby_video"
+                | "no_dolby_audio"
+                | "no_hdr"
+                | "no_hires"
+                | "prefer_douyin_original" => {
                     manager
                         .update_config_item("filter_option", serde_json::to_value(&config.filter_option)?)
                         .await
@@ -12515,6 +14763,54 @@ pub async fn update_config_internal(
                         .update_config_item(
                             "multi_page_use_season_structure",
                             serde_json::to_value(config.multi_page_use_season_structure)?,
+                        )
+                        .await
+                }
+                "auto_reorganize_pages" => {
+                    manager
+                        .update_config_item(
+                            "auto_reorganize_pages",
+                            serde_json::to_value(config.auto_reorganize_pages)?,
+                        )
+                        .await
+                }
+                "filename_strict_cleaning" => {
+                    manager
+                        .update_config_item(
+                            "filename_strict_cleaning",
+                            serde_json::to_value(config.filename_strict_cleaning)?,
+                        )
+                        .await
+                }
+                "paused_scan_platforms" => {
+                    manager
+                        .update_config_item(
+                            "paused_scan_platforms",
+                            serde_json::to_value(&config.paused_scan_platforms)?,
+                        )
+                        .await
+                }
+                "quick_subscribe_paths" => {
+                    manager
+                        .update_config_item(
+                            "quick_subscribe_paths",
+                            serde_json::to_value(&config.quick_subscribe_paths)?,
+                        )
+                        .await
+                }
+                "download_staging_dir" => {
+                    manager
+                        .update_config_item(
+                            "download_staging_dir",
+                            serde_json::to_value(&config.download_staging_dir)?,
+                        )
+                        .await
+                }
+                "download_staging_previous_dirs" => {
+                    manager
+                        .update_config_item(
+                            "download_staging_previous_dirs",
+                            serde_json::to_value(&config.download_staging_previous_dirs)?,
                         )
                         .await
                 }
@@ -12851,6 +15147,12 @@ async fn rename_existing_files(
     });
     handlebars.register_helper("truncate", Box::new(truncate));
 
+    // 与下载引擎保持一致：按 UTF-8 字节截取（中文约 3 字节/字）
+    handlebars_helper!(truncate_bytes: |s: String, len: usize| {
+        crate::utils::filenamify::truncate_utf8_bytes(&s, len)
+    });
+    handlebars.register_helper("truncate_bytes", Box::new(truncate_bytes));
+
     // 使用register_template_string而不是path_safe_register来避免生命周期问题
     // 同时处理正斜杠和反斜杠，确保跨平台兼容性
     // **修复：使用更唯一的分隔符标记，避免与文件名中的下划线冲突**
@@ -12903,7 +15205,7 @@ async fn rename_existing_files(
     for video in all_videos {
         // 检查视频类型，决定是否需要重命名
         let is_single_page = video.single_page.unwrap_or(true);
-        let is_bangumi = video.source_type == Some(1);
+        let is_bangumi = bili_sync_entity::is_episode_source_type(video.source_type);
         let is_collection = video.collection_id.is_some();
 
         // 根据视频类型和配置更新情况决定是否跳过
@@ -13766,6 +16068,252 @@ pub async fn get_bangumi_seasons(
     }
 }
 
+/// 获取某个讲师（UP 主）名下的全部课程
+#[utoipa::path(
+    get,
+    path = "/api/pugv/up-courses",
+    params(
+        ("up_id" = String, Query, description = "讲师（UP 主）的 mid")
+    ),
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::PugvUpCoursesResponse>),
+    )
+)]
+pub async fn get_pugv_up_courses(
+    Query(params): Query<crate::api::request::PugvUpCoursesRequest>,
+) -> Result<ApiResponse<crate::api::response::PugvUpCoursesResponse>, ApiError> {
+    use crate::bilibili::{pugv::Pugv, BiliClient};
+
+    let up_id = params.up_id.trim().to_string();
+    if up_id.is_empty() {
+        return Err(anyhow!("UP 主 ID 不能为空").into());
+    }
+    if !up_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(anyhow!("UP 主 ID 必须是纯数字的 mid").into());
+    }
+
+    // 课程列表不需要登录也能读取
+    let bili_client = BiliClient::new(String::new());
+    let courses = Pugv::fetch_up_courses(&bili_client, &up_id).await.map_err(|e| {
+        error!("获取讲师 {} 的课程列表失败: {:#}", up_id, e);
+        e
+    })?;
+
+    let data = courses
+        .into_iter()
+        .map(|course| crate::api::response::PugvCourseItem {
+            season_id: course.season_id,
+            title: course.title,
+            cover: course.cover,
+            episode_count: course.episode_count,
+            status: course.status,
+            subtitle: course.subtitle,
+        })
+        .collect();
+
+    Ok(ApiResponse::ok(crate::api::response::PugvUpCoursesResponse {
+        success: true,
+        up_id,
+        data,
+    }))
+}
+
+/// 获取哔哩哔哩漫画的作品信息（添加漫画源时自动填名）
+#[utoipa::path(
+    get,
+    path = "/api/manga/comic",
+    params(
+        ("comic_id" = String, Query, description = "B 漫 comic_id，可传 mc25969 或完整链接")
+    ),
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::MangaComicResponse>),
+    )
+)]
+pub async fn get_manga_comic(
+    Query(params): Query<crate::api::request::MangaComicRequest>,
+) -> Result<ApiResponse<crate::api::response::MangaComicResponse>, ApiError> {
+    let comic_id = crate::bilibili::manga::normalize_comic_id(&params.comic_id);
+    if comic_id.is_empty() {
+        return Err(anyhow!("漫画 ID 不能为空，请填写漫画链接（mc 后面的数字）或直接填写 comic_id").into());
+    }
+
+    let comic = crate::bilibili::manga::fetch_comic_detail(&comic_id)
+        .await
+        .map_err(|e| {
+            error!("获取漫画 mc{} 信息失败: {:#}", comic_id, e);
+            e
+        })?;
+
+    Ok(ApiResponse::ok(crate::api::response::MangaComicResponse {
+        success: true,
+        comic_id,
+        title: comic.title,
+        author: comic.author,
+        cover: comic.cover,
+        intro: comic.intro,
+        episode_count: comic.episodes.len() as u64,
+        is_finish: comic.is_finish,
+    }))
+}
+
+/// 取漫画一话的页面清单（详情页的网页阅读器用）
+#[utoipa::path(
+    get,
+    path = "/api/manga/chapter/{video_id}",
+    params(
+        ("video_id" = i32, Path, description = "漫画话（video）id")
+    ),
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::MangaChapterResponse>),
+    )
+)]
+pub async fn get_manga_chapter(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+    Path(video_id): Path<i32>,
+) -> Result<ApiResponse<crate::api::response::MangaChapterResponse>, ApiError> {
+    let video = video::Entity::find_by_id(video_id)
+        .one(db.as_ref())
+        .await?
+        .ok_or(InnerApiError::NotFound(video_id))?;
+    if !bili_sync_entity::is_manga_source_type(video.source_type) {
+        return Err(InnerApiError::BadRequest(format!("视频 #{} 不是漫画话，没有可阅读的 CBZ", video_id)).into());
+    }
+    let path = video.path.clone();
+    if path.trim().is_empty() {
+        return Err(InnerApiError::BadRequest(format!("漫画话「{}」还没有落盘文件", video.name)).into());
+    }
+
+    let manifest_path = path.clone();
+    let manifest = tokio::task::spawn_blocking(move || {
+        crate::manga_reader::read_chapter_manifest(std::path::Path::new(&manifest_path))
+    })
+    .await
+    .map_err(|error| anyhow!("读取漫画话失败: {}", error))?
+    .map_err(|error| {
+        error!("读取漫画话「{}」失败: {:#}", video.name, error);
+        error
+    })?;
+
+    Ok(ApiResponse::ok(crate::api::response::MangaChapterResponse {
+        success: true,
+        video_id,
+        title: video.name,
+        path: manifest.path,
+        size_bytes: manifest.size_bytes,
+        page_count: manifest.pages.len() as u64,
+        pages: manifest
+            .pages
+            .into_iter()
+            .map(|page| crate::api::response::MangaChapterPageResponse {
+                index: page.index,
+                name: page.name,
+                size: page.size,
+            })
+            .collect(),
+    }))
+}
+
+/// 取漫画一话里的某一页图片（详情页的网页阅读器用）
+#[utoipa::path(
+    get,
+    path = "/api/manga/page/{video_id}/{index}",
+    params(
+        ("video_id" = i32, Path, description = "漫画话（video）id"),
+        ("index" = usize, Path, description = "页号，从 0 起")
+    ),
+    responses(
+        (status = 200, description = "图片数据", content_type = "image/*"),
+    )
+)]
+pub async fn get_manga_page(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+    Path((video_id, index)): Path<(i32, usize)>,
+) -> Result<axum::response::Response, ApiError> {
+    let video = video::Entity::find_by_id(video_id)
+        .one(db.as_ref())
+        .await?
+        .ok_or(InnerApiError::NotFound(video_id))?;
+    if !bili_sync_entity::is_manga_source_type(video.source_type) {
+        return Err(InnerApiError::BadRequest(format!("视频 #{} 不是漫画话", video_id)).into());
+    }
+    let path = video.path.clone();
+    if path.trim().is_empty() {
+        return Err(InnerApiError::BadRequest(format!("漫画话「{}」还没有落盘文件", video.name)).into());
+    }
+
+    let page_path = path.clone();
+    let (bytes, content_type) = tokio::task::spawn_blocking(move || {
+        crate::manga_reader::read_chapter_page(std::path::Path::new(&page_path), index)
+    })
+    .await
+    .map_err(|error| anyhow!("读取漫画分页失败: {}", error))?
+    .map_err(|error| {
+        if let Some(out_of_range) = error.downcast_ref::<crate::manga_reader::PageOutOfRange>() {
+            return ApiError::bad_request(format!("漫画「{}」{}", video.name, out_of_range));
+        }
+        debug!("读取漫画「{}」第 {} 页失败: {:#}", video.name, index + 1, error);
+        ApiError::from(error)
+    })?;
+
+    Ok(axum::response::Response::builder()
+        .status(200)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", IMAGE_PROXY_CACHE_CONTROL)
+        .header("X-Image-Cache", "LOCAL")
+        .body(axum::body::Body::from(bytes))
+        .unwrap())
+}
+
+/// 关键词搜索哔哩哔哩漫画（添加漫画源时按名字挑作品）
+#[utoipa::path(
+    get,
+    path = "/api/manga/search",
+    params(
+        ("keyword" = String, Query, description = "搜索关键词（漫画名 / 作者名）"),
+        ("page" = Option<u32>, Query, description = "页码，默认 1"),
+        ("page_size" = Option<u32>, Query, description = "每页数量，默认 20，最大 50")
+    ),
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::MangaSearchResponse>),
+    )
+)]
+pub async fn get_manga_search(
+    Query(params): Query<crate::api::request::MangaSearchRequest>,
+) -> Result<ApiResponse<crate::api::response::MangaSearchResponse>, ApiError> {
+    let keyword = params.keyword.trim().to_string();
+    if keyword.is_empty() {
+        return Err(anyhow!("请输入搜索关键词").into());
+    }
+    let page = params.page.max(1);
+    let page_size = params.page_size.clamp(1, 50);
+
+    let (items, has_more) = crate::bilibili::manga::search_comics(&keyword, page, page_size)
+        .await
+        .map_err(|e| {
+            error!("搜索漫画「{}」失败: {:#}", keyword, e);
+            e
+        })?;
+
+    Ok(ApiResponse::ok(crate::api::response::MangaSearchResponse {
+        success: true,
+        keyword,
+        page,
+        has_more,
+        results: items
+            .into_iter()
+            .map(|item| crate::api::response::MangaSearchItemResponse {
+                comic_id: item.comic_id,
+                title: item.title,
+                author: item.author,
+                cover: item.cover,
+                styles: item.styles,
+                is_finish: item.is_finish,
+                url: item.url,
+            })
+            .collect(),
+    }))
+}
+
 /// 搜索bilibili内容
 #[utoipa::path(
     get,
@@ -14101,7 +16649,13 @@ pub async fn get_submission_videos(
     match result {
         Ok((videos, total)) => {
             let response = SubmissionVideosResponse {
-                videos,
+                videos: videos
+                    .into_iter()
+                    .map(|mut video| {
+                        video.author = None;
+                        video
+                    })
+                    .collect(),
                 total,
                 page,
                 page_size,
@@ -14526,12 +17080,12 @@ pub async fn get_log_files() -> Result<ApiResponse<LogFilesResponse>, ApiError> 
     }
 
     // 最新的放前面
-    files.sort_by(|a, b| b.modified.cmp(&a.modified));
+    files.sort_by_key(|file| std::cmp::Reverse(file.modified));
 
     Ok(ApiResponse::ok(LogFilesResponse { files }))
 }
 
-/// 日志文件信息
+/// 日志文件信息。
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LogFileInfo {
     pub level: String,
@@ -14540,7 +17094,7 @@ pub struct LogFileInfo {
     pub modified: u64,
 }
 
-/// 日志文件列表响应
+/// 日志文件列表响应。
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LogFilesResponse {
     pub files: Vec<LogFileInfo>,
@@ -14563,6 +17117,7 @@ pub struct QueueStatusResponse {
     pub video_delete_queue: QueueInfo,
     pub add_queue: QueueInfo,
     pub danmaku_queue: QueueInfo,
+    pub ai_rename_queue: QueueInfo,
     pub config_queue: ConfigQueueInfo,
 }
 
@@ -14592,6 +17147,22 @@ pub struct CancelQueueTaskResponse {
     pub message: String,
 }
 
+/// 获取当前正在下载的任务实时进度（供首页「正在下载」展示）。
+#[utoipa::path(
+    get,
+    path = "/api/downloads/progress",
+    responses(
+        (status = 200, description = "获取当前下载进度成功", body = Vec<crate::download_progress::DownloadProgressItem>),
+        (status = 500, description = "服务器内部错误", body = String)
+    )
+)]
+pub async fn get_downloads_progress(
+) -> Result<ApiResponse<Vec<crate::download_progress::DownloadProgressItem>>, ApiError> {
+    Ok(ApiResponse::ok(
+        crate::download_progress::DOWNLOAD_PROGRESS.snapshot().await,
+    ))
+}
+
 /// 获取队列状态
 #[utoipa::path(
     get,
@@ -14607,8 +17178,8 @@ pub async fn get_queue_status() -> Result<ApiResponse<QueueStatusResponse>, ApiE
 
 async fn load_queue_status_response() -> QueueStatusResponse {
     use crate::task::{
-        ADD_TASK_QUEUE, CONFIG_TASK_QUEUE, DELETE_TASK_QUEUE, REFRESH_DANMAKU_TASK_QUEUE, TASK_CONTROLLER,
-        VIDEO_DELETE_TASK_QUEUE,
+        ADD_TASK_QUEUE, AI_RENAME_HISTORY_TASK_QUEUE, CONFIG_TASK_QUEUE, DELETE_TASK_QUEUE, REFRESH_DANMAKU_TASK_QUEUE,
+        TASK_CONTROLLER, VIDEO_DELETE_TASK_QUEUE,
     };
 
     // 获取扫描状态
@@ -14675,6 +17246,20 @@ async fn load_queue_status_response() -> QueueStatusResponse {
         })
         .collect();
 
+    // 获取 AI 批量重命名队列状态
+    let ai_rename_raw_tasks = AI_RENAME_HISTORY_TASK_QUEUE.list_tasks().await;
+    let ai_rename_queue_length = ai_rename_raw_tasks.len();
+    let ai_rename_is_processing = AI_RENAME_HISTORY_TASK_QUEUE.is_processing();
+    let ai_rename_tasks = ai_rename_raw_tasks
+        .into_iter()
+        .map(|task| QueueTaskInfo {
+            task_id: task.task_id,
+            task_type: "ai_rename_history".to_string(),
+            description: format!("AI 批量重命名 {}:{}", task.source_type, task.source_id),
+            created_at: now_standard_string(),
+        })
+        .collect();
+
     // 获取配置队列状态
     let config_update_raw_tasks = CONFIG_TASK_QUEUE.list_update_tasks().await;
     let config_reload_raw_tasks = CONFIG_TASK_QUEUE.list_reload_tasks().await;
@@ -14723,6 +17308,11 @@ async fn load_queue_status_response() -> QueueStatusResponse {
             length: danmaku_queue_length,
             is_processing: danmaku_is_processing,
             tasks: danmaku_tasks,
+        },
+        ai_rename_queue: QueueInfo {
+            length: ai_rename_queue_length,
+            is_processing: ai_rename_is_processing,
+            tasks: ai_rename_tasks,
         },
         config_queue: ConfigQueueInfo {
             update_length: config_update_length,
@@ -15144,8 +17734,28 @@ fn local_cover_not_found_response() -> axum::response::Response {
 )]
 pub async fn get_video_local_cover(
     Extension(db): Extension<Arc<DatabaseConnection>>,
-    Path(video_id): Path<i32>,
+    Path(resource_id): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
+    if let Some(video_id) = crate::youtube::unified_youtube_id(&resource_id) {
+        let Some(cover_path) = crate::youtube::unified_youtube_cover_path(db.as_ref(), video_id).await? else {
+            return Ok(local_cover_not_found_response());
+        };
+        let image_data = tokio::fs::read(&cover_path).await?;
+        let content_type = mime_guess::from_path(&cover_path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string();
+        return Ok(axum::response::Response::builder()
+            .status(200)
+            .header("Content-Type", content_type)
+            .header("Cache-Control", IMAGE_PROXY_CACHE_CONTROL)
+            .header("X-Image-Cache", "LOCAL")
+            .body(axum::body::Body::from(image_data))
+            .unwrap());
+    }
+    let video_id = resource_id
+        .parse::<i32>()
+        .map_err(|_| crate::api::error::InnerApiError::BadRequest("无效的视频ID".to_string()))?;
     let Some(video_model) = video::Entity::find_by_id(video_id).one(db.as_ref()).await? else {
         debug!("本地封面兜底未命中：视频不存在 video_id={}", video_id);
         return Ok(local_cover_not_found_response());
@@ -15206,6 +17816,49 @@ pub async fn get_video_local_cover(
 
 #[utoipa::path(
     get,
+    path = "/api/videos/{video_id}/images/{image_index}",
+    params(
+        ("video_id" = String, Path, description = "统一视频资源ID，例如 douyin-123"),
+        ("image_index" = usize, Path, description = "图文原图序号，从1开始")
+    ),
+    responses(
+        (status = 200, description = "抖音图文本地原图", content_type = "image/*"),
+        (status = 404, description = "没有对应的本地原图")
+    )
+)]
+pub async fn get_video_local_image(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+    Path((resource_id, image_index)): Path<(String, usize)>,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(video_id) = crate::youtube::unified_youtube_id(&resource_id) else {
+        return Ok(local_cover_not_found_response());
+    };
+    let Some(image_path) = crate::youtube::unified_youtube_image_path(db.as_ref(), video_id, image_index).await? else {
+        return Ok(local_cover_not_found_response());
+    };
+    let image_data = match tokio::fs::read(&image_path).await {
+        Ok(image_data) if !image_data.is_empty() => image_data,
+        Ok(_) => return Ok(local_cover_not_found_response()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(local_cover_not_found_response());
+        }
+        Err(error) => return Err(anyhow!("读取抖音图文原图失败: {} ({})", image_path.display(), error).into()),
+    };
+    let content_type = mime_guess::from_path(&image_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    Ok(axum::response::Response::builder()
+        .status(200)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", IMAGE_PROXY_CACHE_CONTROL)
+        .header("X-Image-Cache", "LOCAL")
+        .body(axum::body::Body::from(image_data))
+        .unwrap())
+}
+
+#[utoipa::path(
+    get,
     path = "/api/proxy/image",
     params(
         ("url" = String, Query, description = "图片URL"),
@@ -15232,10 +17885,50 @@ pub async fn proxy_image(
         headers.get(IF_NONE_MATCH).is_some()
     );
 
-    // 验证URL是否来自B站
-    if !url.contains("hdslb.com") && !url.contains("bilibili.com") {
-        debug!("图片代理拒绝非B站URL: {}", summarize_image_url(&url));
-        return Err(anyhow!("只支持B站图片URL").into());
+    // 严格按解析后的 host 白名单校验，不使用 contains，避免 SSRF。
+    let parsed_url = reqwest::Url::parse(&url).context("无效的图片 URL")?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(anyhow!("图片 URL 只支持 HTTP/HTTPS").into());
+    }
+    let host = parsed_url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| anyhow!("图片 URL 缺少主机名"))?;
+    let host_matches = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    let is_bilibili_image = ["hdslb.com", "bilibili.com"].iter().any(|domain| host_matches(domain));
+    let is_youtube_image = [
+        "ytimg.com",
+        "ggpht.com",
+        "googleusercontent.com",
+        "youtube.com",
+        "googlevideo.com",
+    ]
+    .iter()
+    .any(|domain| host_matches(domain));
+    let is_douyin_image = [
+        "douyinpic.com",
+        "douyincdn.com",
+        "byteimg.com",
+        "pstatp.com",
+        "ibytedtos.com",
+        "bytecdn.cn",
+    ]
+    .iter()
+    .any(|domain| host_matches(domain));
+    let is_tiktok_image = [
+        "tiktokcdn.com",
+        "tiktokcdn-us.com",
+        "tiktokcdn-eu.com",
+        "tiktokcdn-in.com",
+        "tiktokcdn-jp.com",
+        "tiktokcdn-global.com",
+        "tiktokv.com",
+    ]
+    .iter()
+    .any(|domain| host_matches(domain));
+    if !is_bilibili_image && !is_youtube_image && !is_douyin_image && !is_tiktok_image {
+        debug!("图片代理拒绝非白名单 URL: {}", summarize_image_url(&url));
+        return Err(anyhow!("只支持 B 站、YouTube、抖音和 TikTok 图片 URL").into());
     }
 
     let now = Utc::now();
@@ -15264,43 +17957,140 @@ pub async fn proxy_image(
         );
     }
 
-    // 创建HTTP客户端
-    let client = reqwest::Client::new();
-
-    // 请求图片，添加必要的请求头
+    // 图片回源下载：TikTok 图片 CDN（tiktokcdn）按 TLS/JA3 指纹拒绝普通 HTTP
+    // 客户端（403 Access Denied），必须走 curl-impersonate（Chrome 指纹）；
+    // YouTube 走外源代理，B 站/抖音仍用 reqwest。
     tracing::debug!("图片缓存未命中，开始回源下载: {}", summarize_image_url(&url));
 
-    let request = client.get(&url).headers(create_image_headers());
-
-    // 图片下载请求头日志已在建造器时设置
-
-    let response = request.send().await;
-    let response = match response {
-        Ok(resp) => {
-            tracing::debug!("图片下载请求成功 - 状态码: {}, URL: {}", resp.status(), resp.url());
-            resp
+    let (content_type, image_data) = if is_tiktok_image {
+        let headers: Vec<(&str, &str)> = vec![
+            ("user-agent", crate::tiktok::TIKTOK_WEB_UA),
+            ("accept", "*/*"),
+            ("accept-language", "zh-CN,zh;q=0.9,en;q=0.8"),
+            ("referer", "https://www.tiktok.com/"),
+        ];
+        // 第一次直接请求；403（直链签名过期）时通过 item/detail 刷新直链再试一次。
+        let mut target = url.clone();
+        let mut refreshed = false;
+        loop {
+            match crate::tiktok_impersonate::tiktok_impersonated_get(&target, &headers, Duration::from_secs(45)).await {
+                Ok((200, body, response_headers)) => {
+                    let content_type = response_headers
+                        .iter()
+                        .find(|(name, _)| name == "content-type")
+                        .map(|(_, value)| value.clone())
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| "image/jpeg".to_string());
+                    break (content_type, body);
+                }
+                Ok((status, _, _)) if status == 403 && !refreshed => {
+                    refreshed = true;
+                    match crate::tiktok::refresh_tiktok_cover_url(db.as_ref(), &url).await {
+                        Ok(Some(fresh)) if fresh != url => {
+                            debug!("TikTok 图片直链签名过期，已刷新直链重试: {}", summarize_image_url(&url));
+                            target = fresh;
+                            continue;
+                        }
+                        Ok(_) => {
+                            // 刷新失败：直链已过期且当前无本地封面可兜底，按“无图”优雅返回，
+                            // 避免每个过期封面都刷 ERROR（详情接口需要浏览器 BotGuard 验证）。
+                            debug!(
+                                "TikTok 图片直链过期且无可刷新直链（无本地封面兜底），返回无图: {}",
+                                summarize_image_url(&url)
+                            );
+                            return Ok(local_cover_not_found_response());
+                        }
+                        Err(error) => {
+                            debug!(error = %error, "刷新 TikTok 图片直链失败，按无图兜底返回（详情接口需要浏览器 BotGuard 验证）");
+                            return Ok(local_cover_not_found_response());
+                        }
+                    }
+                }
+                Ok((status, _, _)) => {
+                    debug!(
+                        "TikTok 图片下载非 200 状态（{}），按无图兜底返回: {}",
+                        status,
+                        summarize_image_url(&url)
+                    );
+                    return Ok(local_cover_not_found_response());
+                }
+                Err(error) => {
+                    debug!("使用 Chrome 指纹下载 TikTok 图片失败，按无图兜底返回: {error:#}");
+                    return Ok(local_cover_not_found_response());
+                }
+            }
         }
-        Err(e) => {
-            tracing::error!("图片下载请求失败 - URL: {}, 错误: {}", url, e);
-            return Err(anyhow!("请求图片失败: {}", e).into());
+    } else {
+        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(90));
+        if is_youtube_image {
+            let external_proxy = crate::config::with_config(|bundle| {
+                let proxy = bundle.config.proxy.trim();
+                if !proxy.is_empty() {
+                    proxy.to_string()
+                } else {
+                    bundle.config.youtube_proxy.trim().to_string()
+                }
+            });
+            if !external_proxy.is_empty() {
+                client_builder = client_builder
+                    .no_proxy()
+                    .proxy(reqwest::Proxy::all(&external_proxy).context("无效的网络代理地址")?);
+            }
         }
+        let client = client_builder.build().context("创建图片 HTTP 客户端失败")?;
+
+        let mut image_headers = create_image_headers();
+        if is_youtube_image {
+            image_headers.insert(
+                reqwest::header::REFERER,
+                reqwest::header::HeaderValue::from_static("https://www.youtube.com/"),
+            );
+        } else if is_douyin_image {
+            image_headers.insert(
+                reqwest::header::REFERER,
+                reqwest::header::HeaderValue::from_static("https://www.douyin.com/"),
+            );
+        }
+        let request = client.get(parsed_url).headers(image_headers);
+
+        let response = match request.send().await {
+            Ok(resp) => {
+                tracing::debug!("图片下载请求成功 - 状态码: {}, URL: {}", resp.status(), resp.url());
+                resp
+            }
+            Err(e) => {
+                tracing::error!("图片下载请求失败 - URL: {}, 错误: {}", url, e);
+                return Err(anyhow!("请求图片失败: {}", e).into());
+            }
+        };
+
+        if !response.status().is_success() {
+            // 封面缺失是常态（YouTube 会给无封面视频一个不存在的
+            // `img/no_thumbnail.jpg`，抖音也会删旧封面），404 不该刷 ERROR 日志。
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                tracing::debug!("图片不存在（404） - URL: {}", url);
+            } else {
+                tracing::warn!("图片下载状态码异常 - URL: {}, 状态码: {}", url, response.status());
+            }
+            return Err(anyhow!("图片请求失败: {}", response.status()).into());
+        }
+
+        // 获取内容类型
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_string();
+
+        // 获取图片数据（统一为 Vec<u8>，与 TikTok curl-impersonate 分支一致）
+        let image_data = response
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("读取图片数据失败: {}", e))?
+            .to_vec();
+        (content_type, image_data)
     };
-
-    if !response.status().is_success() {
-        tracing::error!("图片下载状态码错误 - URL: {}, 状态码: {}", url, response.status());
-        return Err(anyhow!("图片请求失败: {}", response.status()).into());
-    }
-
-    // 获取内容类型
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-
-    // 获取图片数据
-    let image_data = response.bytes().await.map_err(|e| anyhow!("读取图片数据失败: {}", e))?;
     let etag = proxy_image_etag(&image_data);
     debug!(
         "图片回源下载完成: url={}, content_type={}, bytes={}, etag={}",
@@ -15759,6 +18549,50 @@ pub async fn setup_auth_token(
     Ok(ApiResponse::ok(response))
 }
 
+/// 把当前内存里的 B 站凭据写入数据库，并重新加载配置包。
+///
+/// **无论是否正在扫描都必须落库**。之前扫描期间只把「重载配置」任务入队，新凭据
+/// 只写在内存里；随后那次 reload 又从数据库读回旧凭据，于是「扫码登录成功，但一直
+/// 报账号未登录（-101）」。写库失败时短暂重试几次，避开扫描期间的 SQLite 写锁。
+async fn persist_bilibili_credential(
+    db: &DatabaseConnection,
+    credential: &crate::bilibili::Credential,
+) -> Result<(), ApiError> {
+    use crate::config::ConfigManager;
+
+    // 注意：`Config::clone()` 会为 credential 新建一个 ArcSwap（不是共享槽位），
+    // 所以 `reload_config().credential.store(...)` 只改到临时副本。这里必须直接用
+    // 调用方手上的新凭据序列化，写库后再 reload 配置包让它全局生效。
+    let credential_value =
+        serde_json::to_value(credential).map_err(|error| ApiError::from(anyhow!("序列化凭据失败: {error}")))?;
+    let manager = ConfigManager::new(db.clone());
+
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 1..=5u32 {
+        match manager.update_config_item("credential", credential_value.clone()).await {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(error) => {
+                warn!(attempt, %error, "保存 B站凭据到数据库失败，稍后重试");
+                last_error = Some(error);
+                tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(attempt))).await;
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(ApiError::from(anyhow!("保存凭证失败: {error}")));
+    }
+    info!("B站凭证已保存到数据库");
+
+    if let Err(error) = crate::config::reload_config_bundle().await {
+        warn!(%error, "重新加载配置包失败，回退到直接重载配置");
+        crate::config::reload_config();
+    }
+    Ok(())
+}
+
 /// 更新B站登录凭证
 #[utoipa::path(
     put,
@@ -15831,47 +18665,9 @@ pub async fn update_credential(
         tracing::debug!("使用用户提供的 DedeUserID__ckMd5");
     }
 
-    // 更新配置中的凭证
-    let config = crate::config::reload_config();
-    config.credential.store(Some(std::sync::Arc::new(new_credential)));
-
-    // 移除配置文件保存 - 配置现在完全基于数据库
-    // config.save().map_err(|e| ApiError::from(anyhow!("保存配置失败: {}", e)))?;
-
-    // 检查是否正在扫描，如果是则通过任务队列处理
-    if crate::task::is_scanning() {
-        // 将配置更新任务加入队列
-        use uuid::Uuid;
-        let reload_task = crate::task::ReloadConfigTask {
-            task_id: Uuid::new_v4().to_string(),
-        };
-        crate::task::enqueue_reload_task(reload_task, &db).await?;
-        info!("检测到正在扫描，凭证保存任务已加入队列");
-    } else {
-        // 只更新凭据配置项，避免覆盖其他配置
-        use crate::config::ConfigManager;
-        let manager = ConfigManager::new(db.as_ref().clone());
-
-        let credential_json = serde_json::to_value(&config.credential).map_err(|e| {
-            warn!("序列化凭据失败: {}", e);
-            e
-        });
-
-        if let Ok(credential_value) = credential_json {
-            if let Err(e) = manager.update_config_item("credential", credential_value).await {
-                warn!("更新凭据配置失败: {}", e);
-            } else {
-                info!("凭证已保存到数据库");
-            }
-        }
-
-        // 重新加载全局配置包（从数据库）
-        if let Err(e) = crate::config::reload_config_bundle().await {
-            warn!("重新加载配置包失败: {}", e);
-            // 回退到传统的重新加载方式
-            crate::config::reload_config();
-        }
-    }
+    // 无论是否正在扫描都直接落库：扫描期间只入队 reload 会导致新凭据丢失
+    // （reload 会把内存改回数据库里的旧值）。写库后再 reload 配置包生效。
+    persist_bilibili_credential(db.as_ref(), &new_credential).await?;
 
     let response = crate::api::response::UpdateCredentialResponse {
         success: true,
@@ -16179,54 +18975,16 @@ pub async fn poll_qr_status(
             user_info: None,
         },
         LoginStatus::Confirmed(login_result) => {
-            // 保存凭证到配置系统
-            let config = crate::config::reload_config();
-            config
-                .credential
-                .store(Some(std::sync::Arc::new(login_result.credential.clone())));
+            // 扫码确认后立即落库并重载配置包：写库 → reload 才真正全局生效。
+            // （扫描期间只入队 reload 会让新凭据丢失，表现为「登录成功但一直 -101」。）
+            persist_bilibili_credential(db.as_ref(), &login_result.credential).await?;
 
-            // 检查是否正在扫描，如果是则通过任务队列处理
-            if crate::task::is_scanning() {
-                // 将配置更新任务加入队列
-                use uuid::Uuid;
-                let reload_task = crate::task::ReloadConfigTask {
-                    task_id: Uuid::new_v4().to_string(),
-                };
-                crate::task::enqueue_reload_task(reload_task, &db)
-                    .await
-                    .map_err(|e| ApiError::from(anyhow!("保存凭证失败: {}", e)))?;
-                info!("检测到正在扫描，凭证保存任务已加入队列");
+            // 用户登录成功后，尝试初始化硬件指纹
+            use crate::hardware::HardwareFingerprint;
+            if let Err(e) = HardwareFingerprint::reinit_if_user_changed(db.as_ref()).await {
+                debug!("硬件指纹初始化失败: {}", e);
             } else {
-                // 只更新凭据配置项，避免覆盖其他配置
-                use crate::config::ConfigManager;
-                let manager = ConfigManager::new(db.as_ref().clone());
-
-                let credential_json = serde_json::to_value(&config.credential).map_err(|e| {
-                    error!("序列化凭据失败: {}", e);
-                    ApiError::from(anyhow!("序列化凭据失败: {}", e))
-                })?;
-
-                if let Err(e) = manager.update_config_item("credential", credential_json).await {
-                    error!("保存凭证到数据库失败: {}", e);
-                    return Err(ApiError::from(anyhow!("保存凭证失败: {}", e)));
-                } else {
-                    info!("扫码登录凭证已保存到数据库");
-                }
-
-                // 重新加载全局配置包（从数据库）
-                if let Err(e) = crate::config::reload_config_bundle().await {
-                    warn!("重新加载配置包失败: {}", e);
-                    // 回退到传统的重新加载方式
-                    crate::config::reload_config();
-                }
-
-                // 用户登录成功后，尝试初始化硬件指纹
-                use crate::hardware::HardwareFingerprint;
-                if let Err(e) = HardwareFingerprint::reinit_if_user_changed(db.as_ref()).await {
-                    debug!("硬件指纹初始化失败: {}", e);
-                } else {
-                    info!("登录后硬件指纹初始化完成");
-                }
+                info!("登录后硬件指纹初始化完成");
             }
 
             crate::api::response::QRPollResponse {
@@ -16340,6 +19098,76 @@ pub async fn get_current_user() -> Result<ApiResponse<crate::api::response::QRUs
     }))
 }
 
+/// 删除凭证后的提示文案。
+///
+/// 删除接口是幂等的：本来就没有凭证时也返回 200，只是提示语不同。抽成纯函数
+/// 方便单测两个分支，handler 里只负责调用。
+fn credential_clear_message(platform: &str, existed: bool) -> String {
+    if existed {
+        format!("已删除{platform}登录凭证")
+    } else {
+        format!("{platform}登录凭证已不存在（本就没有可删除的凭证）")
+    }
+}
+
+/// 凭证库里是否至少存在一个指定 key（用于生成幂等提示语）。
+fn credential_store_has_any(keys: &[&str]) -> bool {
+    keys.iter().any(|key| crate::credential_store::has(key))
+}
+
+/// 删除 YouTube 登录凭证（设置页「删除当前凭证」）。
+///
+/// 幂等：没有凭证时同样返回成功。删除后清空最近一次探测结论，让设置页回到「未导入」。
+pub async fn clear_youtube_credentials() -> Result<ApiResponse<CredentialClearResponse>, ApiError> {
+    let existed = credential_store_has_any(&[crate::credential_store::keys::YOUTUBE_COOKIES]);
+    crate::youtube::clear_youtube_login_state("用户主动删除凭证（设置页）").await;
+    crate::youtube::clear_youtube_session_check();
+    info!(target: "bili_sync_rs::youtube", "已删除 YouTube 登录凭证（用户主动操作）");
+    Ok(ApiResponse::ok(CredentialClearResponse {
+        platform: "youtube".to_string(),
+        logged_in: false,
+        message: credential_clear_message("YouTube", existed),
+    }))
+}
+
+/// 删除抖音登录凭证（设置页「删除当前凭证」）。
+///
+/// 幂等：没有凭证时同样返回成功。登录守护不会再自动删凭证，这里是唯一的删除入口之一。
+pub async fn clear_douyin_credentials() -> Result<ApiResponse<CredentialClearResponse>, ApiError> {
+    let existed = credential_store_has_any(&[
+        crate::credential_store::keys::DOUYIN_COOKIES,
+        crate::credential_store::keys::DOUYIN_SECSDK,
+        crate::credential_store::keys::DOUYIN_MSTOKEN,
+        crate::credential_store::keys::DOUYIN_WEBID,
+        crate::credential_store::keys::DOUYIN_VERIFY_FP,
+    ]);
+    crate::douyin::clear_douyin_login_state().await;
+    crate::youtube::clear_douyin_session_check();
+    info!(target: "bili_sync_rs::douyin", "已删除抖音登录凭证（用户主动操作）");
+    Ok(ApiResponse::ok(CredentialClearResponse {
+        platform: "douyin".to_string(),
+        logged_in: false,
+        message: credential_clear_message("抖音", existed),
+    }))
+}
+
+/// 删除 TikTok 登录凭证（设置页「删除当前凭证」）。
+///
+/// 幂等：没有凭证时同样返回成功。只删登录 Cookie / localStorage，不动手填的 secUid。
+pub async fn clear_tiktok_credentials() -> Result<ApiResponse<CredentialClearResponse>, ApiError> {
+    let existed = credential_store_has_any(&[
+        crate::credential_store::keys::TIKTOK_COOKIES,
+        crate::credential_store::keys::TIKTOK_LOCALSTORAGE,
+    ]);
+    crate::tiktok::clear_tiktok_login_state().await;
+    info!(target: "bili_sync_rs::tiktok", "已删除 TikTok 登录凭证（用户主动操作）");
+    Ok(ApiResponse::ok(CredentialClearResponse {
+        platform: "tiktok".to_string(),
+        logged_in: false,
+        message: credential_clear_message("TikTok", existed),
+    }))
+}
+
 /// 清除当前凭证
 #[utoipa::path(
     post,
@@ -16389,8 +19217,14 @@ pub async fn clear_credential() -> Result<ApiResponse<UpdateCredentialResponse>,
         (status = 500, description = "内部错误")
     )
 )]
-pub async fn pause_scanning_endpoint() -> Result<ApiResponse<crate::api::response::TaskControlResponse>, ApiError> {
+pub async fn pause_scanning_endpoint(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+) -> Result<ApiResponse<crate::api::response::TaskControlResponse>, ApiError> {
     crate::task::pause_scanning().await;
+    // 停止任务后主动清空暂存配置队列，避免用户停止后仍看到“配置任务等待中”。
+    if let Err(e) = crate::task::process_config_tasks(db).await {
+        warn!("停止任务后处理配置任务队列失败: {:#}", e);
+    }
     Ok(ApiResponse::ok(crate::api::response::TaskControlResponse {
         success: true,
         message: "已暂停所有扫描和下载任务".to_string(),
@@ -16477,6 +19311,11 @@ pub async fn refresh_scanning_endpoint(
         }
     }
 
+    // 用户点“任务刷新”时优先执行暂存的配置任务，避免刷新后仍看到配置队列等待。
+    if let Err(e) = crate::task::process_config_tasks(db.clone()).await {
+        warn!("任务刷新时处理配置任务队列失败: {:#}", e);
+    }
+
     // 若暂停中，则先恢复；无论是否暂停，都触发一次立即扫描
     if crate::task::TASK_CONTROLLER.is_paused() {
         crate::task::resume_scanning();
@@ -16496,6 +19335,102 @@ pub async fn refresh_scanning_endpoint(
 pub struct LatestIngestQuery {
     /// 返回条数，默认 10，最大 100
     pub limit: Option<usize>,
+    /// 平台过滤：all / bilibili / youtube / douyin / tiktok，默认 all
+    pub platform: Option<String>,
+}
+
+/// 解析入库记录的平台过滤参数（默认 all）。
+fn resolve_ingest_platform(platform: &Option<String>) -> &'static str {
+    match platform.as_deref().unwrap_or("all") {
+        "bilibili" => "bilibili",
+        "youtube" => "youtube",
+        "douyin" => "douyin",
+        "tiktok" => "tiktok",
+        _ => "all",
+    }
+}
+
+/// 外部平台入库记录行（you_tube_video JOIN you_tube_source）。
+#[derive(sea_orm::FromQueryResult, Debug)]
+struct ExternalIngestRow {
+    video_id: i32,
+    video_name: String,
+    upper_name: String,
+    path: String,
+    ingested_at: String,
+    download_status: String,
+    platform: String,
+}
+
+/// 查询外部平台（YouTube/抖音/TikTok）入库记录，按 created_at 倒序。
+///
+/// `platform` 为 all/youtube/douyin/tiktok 之一；`only_completed` 为 true 时
+/// 只返回已完成/已跳过的视频（用于「最近处理」列表）。
+async fn fetch_external_ingests(
+    db: &DatabaseConnection,
+    platform: &str,
+    limit: usize,
+    only_completed: bool,
+) -> Result<Vec<ExternalIngestRow>, ApiError> {
+    let where_clause = match platform {
+        "youtube" => "WHERE s.source_type NOT LIKE 'douyin%' AND s.source_type NOT LIKE 'tiktok%'",
+        "douyin" => "WHERE s.source_type LIKE 'douyin%'",
+        "tiktok" => "WHERE s.source_type LIKE 'tiktok%'",
+        _ => "",
+    };
+    let completed_clause = if only_completed {
+        if where_clause.is_empty() {
+            "WHERE yv.download_status IN ('completed','skipped')"
+        } else {
+            "AND yv.download_status IN ('completed','skipped')"
+        }
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT
+            yv.id AS video_id,
+            yv.title AS video_name,
+            yv.uploader AS upper_name,
+            COALESCE(yv.output_path, yv.url) AS path,
+            yv.created_at AS ingested_at,
+            yv.download_status AS download_status,
+            CASE
+                WHEN s.source_type LIKE 'tiktok%' THEN 'tiktok'
+                WHEN s.source_type LIKE 'douyin%' THEN 'douyin'
+                ELSE 'youtube'
+            END AS platform
+        FROM you_tube_video yv
+        JOIN you_tube_source s ON yv.source_id = s.id
+        {where_clause}
+        {completed_clause}
+        ORDER BY yv.created_at DESC, yv.id DESC
+        LIMIT {limit}"
+    );
+    ExternalIngestRow::find_by_statement(sea_orm::Statement::from_string(db.get_database_backend(), sql))
+        .all(db)
+        .await
+        .map_err(|e| ApiError::from(InnerApiError::from(e)))
+}
+
+/// 把外部平台入库记录行转换为响应结构。
+fn external_ingest_row_to_item(row: ExternalIngestRow) -> crate::api::response::LatestIngestItemResponse {
+    let status = match row.download_status.as_str() {
+        "completed" | "skipped" => "success",
+        "failed" => "failed",
+        _ => "pending",
+    };
+    crate::api::response::LatestIngestItemResponse {
+        video_id: row.video_id,
+        video_name: row.video_name,
+        upper_name: row.upper_name,
+        path: row.path,
+        ingested_at: row.ingested_at,
+        download_speed_bps: None,
+        status: status.to_string(),
+        series_name: None,
+        platform: row.platform,
+    }
 }
 
 fn extract_series_name_from_share_copy(share_copy: &Option<String>) -> Option<String> {
@@ -16541,6 +19476,7 @@ fn video_to_ingest_item(
         download_speed_bps,
         status: status_label_from_video(&v),
         series_name: extract_series_name_from_share_copy(&v.share_copy),
+        platform: "bilibili".to_string(),
     }
 }
 
@@ -16560,15 +19496,17 @@ fn ingest_event_to_response(e: crate::ingest_log::IngestEvent) -> crate::api::re
         download_speed_bps: e.download_speed_bps,
         status: status_str.to_string(),
         series_name: e.series_name,
+        platform: "bilibili".to_string(),
     }
 }
 
-/// 获取首页「最新入库」列表（只按数据库新增时间排序）
+/// 获取首页「最新入库」列表（按数据库新增时间排序，支持平台过滤）
 #[utoipa::path(
     get,
     path = "/api/ingest/latest",
     params(
-        ("limit" = Option<usize>, Query, description = "返回条数，默认 10，最大 100")
+        ("limit" = Option<usize>, Query, description = "返回条数，默认 10，最大 100"),
+        ("platform" = Option<String>, Query, description = "平台过滤：all / bilibili / youtube / douyin / tiktok，默认 all")
     ),
     responses(
         (status = 200, description = "获取成功", body = crate::api::response::LatestIngestResponse),
@@ -16580,34 +19518,49 @@ pub async fn get_latest_ingests(
     Extension(db): Extension<Arc<DatabaseConnection>>,
 ) -> Result<ApiResponse<crate::api::response::LatestIngestResponse>, ApiError> {
     let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let platform = resolve_ingest_platform(&query.platform);
+    let mut items: Vec<crate::api::response::LatestIngestItemResponse> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, i32)> = std::collections::HashSet::new();
 
-    let videos = video::Entity::find()
-        .order_by_desc(video::Column::CreatedAt)
-        .order_by_desc(video::Column::Id)
-        .limit(limit as u64)
-        .all(db.as_ref())
-        .await
-        .map_err(|e| ApiError::from(InnerApiError::from(e)))?;
+    if platform == "all" || platform == "bilibili" {
+        let videos = video::Entity::find()
+            .order_by_desc(video::Column::CreatedAt)
+            .order_by_desc(video::Column::Id)
+            .limit(limit as u64)
+            .all(db.as_ref())
+            .await
+            .map_err(|e| ApiError::from(InnerApiError::from(e)))?;
+        for v in videos {
+            if seen.insert(("bilibili".to_string(), v.id)) {
+                let created_at = v.created_at.clone();
+                items.push(video_to_ingest_item(v, created_at, None));
+            }
+        }
+    }
 
-    let resp_items = videos
-        .into_iter()
-        .map(|v| {
-            let created_at = v.created_at.clone();
-            video_to_ingest_item(v, created_at, None)
-        })
-        .collect();
+    if platform == "all" || matches!(platform, "youtube" | "douyin" | "tiktok") {
+        let rows = fetch_external_ingests(db.as_ref(), platform, limit, false).await?;
+        for row in rows {
+            if seen.insert((row.platform.clone(), row.video_id)) {
+                items.push(external_ingest_row_to_item(row));
+            }
+        }
+    }
 
-    Ok(ApiResponse::ok(crate::api::response::LatestIngestResponse {
-        items: resp_items,
-    }))
+    // 合并后按时间倒序，截断到 limit
+    items.sort_by(|a, b| b.ingested_at.cmp(&a.ingested_at));
+    items.truncate(limit);
+
+    Ok(ApiResponse::ok(crate::api::response::LatestIngestResponse { items }))
 }
 
-/// 获取首页「最近处理」列表（下载/修复/弹幕等任务完成事件）
+/// 获取首页「最近处理」列表（下载/修复/弹幕等任务完成事件，支持平台过滤）
 #[utoipa::path(
     get,
     path = "/api/ingest/recent",
     params(
-        ("limit" = Option<usize>, Query, description = "返回条数，默认 10，最大 100")
+        ("limit" = Option<usize>, Query, description = "返回条数，默认 10，最大 100"),
+        ("platform" = Option<String>, Query, description = "平台过滤：all / bilibili / youtube / douyin / tiktok，默认 all")
     ),
     responses(
         (status = 200, description = "获取成功", body = crate::api::response::LatestIngestResponse),
@@ -16619,55 +19572,55 @@ pub async fn get_recent_ingests(
     Extension(db): Extension<Arc<DatabaseConnection>>,
 ) -> Result<ApiResponse<crate::api::response::LatestIngestResponse>, ApiError> {
     let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let platform = resolve_ingest_platform(&query.platform);
+    let mut items: Vec<crate::api::response::LatestIngestItemResponse> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, i32)> = std::collections::HashSet::new();
 
-    // 1) 先取内存事件（带速度）
-    let mut items = crate::ingest_log::INGEST_LOG.list_latest(limit).await;
-
-    // 2) 不足时再用 DB 补齐。DB 没有持久化“处理完成时间”，这里用新增时间兜底。
-    if items.len() < limit {
-        let need = limit - items.len();
-        let mut existing_ids = std::collections::HashSet::new();
-        for it in &items {
-            existing_ids.insert(it.video_id);
-        }
-
-        // 只查询已完成的视频（download_status >= STATUS_COMPLETED，即最高位为1）
-        let fallback = video::Entity::find()
-            .filter(video::Column::DownloadStatus.gte(crate::utils::status::STATUS_COMPLETED))
-            .order_by_desc(video::Column::CreatedAt)
-            .limit(need as u64)
-            .all(db.as_ref())
-            .await
-            .map_err(|e| ApiError::from(InnerApiError::from(e)))?;
-
-        for v in fallback {
-            if existing_ids.contains(&v.id) {
-                continue;
+    // 1) 内存事件（B 站下载链路产生，带真实速度）
+    if platform == "all" || platform == "bilibili" {
+        for e in crate::ingest_log::INGEST_LOG.list_latest(limit).await {
+            if seen.insert(("bilibili".to_string(), e.video_id)) {
+                items.push(ingest_event_to_response(e));
             }
-            let status = status_label_from_video(&v);
-            items.push(crate::ingest_log::IngestEvent {
-                video_id: v.id,
-                video_name: v.name.clone(),
-                upper_name: v.upper_name.clone(),
-                path: v.path.clone(),
-                ingested_at: v.created_at.clone(),
-                download_speed_bps: None,
-                status: match status.as_str() {
-                    "deleted" => crate::ingest_log::IngestStatus::Deleted,
-                    "success" => crate::ingest_log::IngestStatus::Success,
-                    _ => crate::ingest_log::IngestStatus::Failed,
-                },
-                series_name: extract_series_name_from_share_copy(&v.share_copy),
-            });
         }
     }
 
-    // 3) 转响应结构
-    let resp_items = items.into_iter().map(ingest_event_to_response).collect();
+    // 2) 内存不足时用 DB 补齐
+    if items.len() < limit {
+        if platform == "all" || platform == "bilibili" {
+            let need = limit - items.len();
+            let fallback = video::Entity::find()
+                .filter(video::Column::DownloadStatus.gte(crate::utils::status::STATUS_COMPLETED))
+                .order_by_desc(video::Column::CreatedAt)
+                .limit(need as u64)
+                .all(db.as_ref())
+                .await
+                .map_err(|e| ApiError::from(InnerApiError::from(e)))?;
+            for v in fallback {
+                if seen.insert(("bilibili".to_string(), v.id)) {
+                    let created_at = v.created_at.clone();
+                    items.push(video_to_ingest_item(v, created_at, None));
+                }
+            }
+        }
+        if platform == "all" || matches!(platform, "youtube" | "douyin" | "tiktok") {
+            let need = limit - items.len();
+            if need > 0 {
+                let rows = fetch_external_ingests(db.as_ref(), platform, need, true).await?;
+                for row in rows {
+                    if seen.insert((row.platform.clone(), row.video_id)) {
+                        items.push(external_ingest_row_to_item(row));
+                    }
+                }
+            }
+        }
+    }
 
-    Ok(ApiResponse::ok(crate::api::response::LatestIngestResponse {
-        items: resp_items,
-    }))
+    // 合并后按时间倒序，截断到 limit
+    items.sort_by(|a, b| b.ingested_at.cmp(&a.ingested_at));
+    items.truncate(limit);
+
+    Ok(ApiResponse::ok(crate::api::response::LatestIngestResponse { items }))
 }
 
 /// 获取视频的BVID信息（用于构建B站链接）
@@ -16699,12 +19652,13 @@ pub async fn get_video_bvid(
         title: video_info.title.clone(),
         bilibili_url:
             // 根据视频类型生成正确的B站URL
-            if video_info.source_type == Some(1) && video_info.ep_id.is_some() {
+            match (video_info.source_type, video_info.ep_id.as_ref()) {
                 // 番剧类型：使用 ep_id 生成番剧专用URL
-                format!("https://www.bilibili.com/bangumi/play/ep{}", video_info.ep_id.as_ref().unwrap())
-            } else {
+                (Some(1), Some(ep_id)) => format!("https://www.bilibili.com/bangumi/play/ep{}", ep_id),
+                // 课程类型：使用 ep_id 生成课程专用URL
+                (Some(2), Some(ep_id)) => format!("https://www.bilibili.com/cheese/play/ep{}", ep_id),
                 // 普通视频：使用 bvid 生成视频URL
-                format!("https://www.bilibili.com/video/{}", video_info.bvid)
+                _ => format!("https://www.bilibili.com/video/{}", video_info.bvid),
             },
     }))
 }
@@ -16917,15 +19871,13 @@ pub async fn get_video_play_info(
     let video_title = video_info.title.clone();
     let bilibili_url =
         // 根据视频类型生成正确的B站URL
-        if video_info.source_type == Some(1) && video_info.ep_id.is_some() {
+        match (video_info.source_type, video_info.ep_id.as_ref()) {
             // 番剧类型：使用 ep_id 生成番剧专用URL
-            format!(
-                "https://www.bilibili.com/bangumi/play/ep{}",
-                video_info.ep_id.as_ref().unwrap()
-            )
-        } else {
+            (Some(1), Some(ep_id)) => format!("https://www.bilibili.com/bangumi/play/ep{}", ep_id),
+            // 课程类型：使用 ep_id 生成课程专用URL
+            (Some(2), Some(ep_id)) => format!("https://www.bilibili.com/cheese/play/ep{}", ep_id),
             // 普通视频：使用 bvid 生成视频URL
-            format!("https://www.bilibili.com/video/{}", video_info.bvid)
+            _ => format!("https://www.bilibili.com/video/{}", video_info.bvid),
         };
 
     let build_error_message = |err: &anyhow::Error| -> String {
@@ -17065,46 +20017,63 @@ pub async fn get_video_play_info(
     let min_qn = filter_option.video_min_quality as u32;
 
     // 获取视频播放链接 - 根据视频类型选择不同的API
-    let mut page_analyzer = if video_info.source_type == Some(1) && video_info.ep_id.is_some() {
-        // 使用番剧专用API
-        let ep_id = video_info.ep_id.as_ref().unwrap();
-        debug!("API播放使用番剧专用API: ep_id={}", ep_id);
-        match video
-            .get_bangumi_page_analyzer_with_fallback_in_range(&page_info, ep_id, max_qn, min_qn)
-            .await
-        {
-            Ok(analyzer) => analyzer,
-            Err(e) => {
-                let message = build_error_message(&e);
-                if is_charge_locked_error(&e) {
-                    info!(
-                        "充电视频未充电，无法获取在线播放信息: page_id={}, bvid={}",
-                        video_info.page_id, video_info.bvid
-                    );
-                } else {
-                    warn!("获取番剧视频分析器失败: {:#}", e);
+    let mut page_analyzer = match (video_info.source_type, video_info.ep_id.as_ref()) {
+        (Some(1), Some(ep_id)) => {
+            // 使用番剧专用API
+            debug!("API播放使用番剧专用API: ep_id={}", ep_id);
+            match video
+                .get_bangumi_page_analyzer_with_fallback_in_range(&page_info, ep_id, max_qn, min_qn)
+                .await
+            {
+                Ok(analyzer) => analyzer,
+                Err(e) => {
+                    let message = build_error_message(&e);
+                    if is_charge_locked_error(&e) {
+                        info!(
+                            "充电视频未充电，无法获取在线播放信息: page_id={}, bvid={}",
+                            video_info.page_id, video_info.bvid
+                        );
+                    } else {
+                        warn!("获取番剧视频分析器失败: {:#}", e);
+                    }
+                    return Ok(fail(message));
                 }
-                return Ok(fail(message));
             }
         }
-    } else {
-        // 使用普通视频API
-        match video
-            .get_page_analyzer_with_fallback_in_range(&page_info, max_qn, min_qn)
-            .await
-        {
-            Ok(analyzer) => analyzer,
-            Err(e) => {
-                let message = build_error_message(&e);
-                if is_charge_locked_error(&e) {
-                    info!(
-                        "充电视频未充电，无法获取在线播放信息: page_id={}, bvid={}",
-                        video_info.page_id, video_info.bvid
-                    );
-                } else {
-                    warn!("获取视频分析器失败: {:#}", e);
+        (Some(2), Some(ep_id)) => {
+            // 使用课程（pugv）专用API
+            debug!("API播放使用课程专用API: ep_id={}", ep_id);
+            match video
+                .get_pugv_page_analyzer_with_fallback_in_range(&page_info, ep_id, max_qn, min_qn)
+                .await
+            {
+                Ok(analyzer) => analyzer,
+                Err(e) => {
+                    let message = build_error_message(&e);
+                    warn!("获取课程视频分析器失败: {:#}", e);
+                    return Ok(fail(message));
                 }
-                return Ok(fail(message));
+            }
+        }
+        _ => {
+            // 使用普通视频API
+            match video
+                .get_page_analyzer_with_fallback_in_range(&page_info, max_qn, min_qn)
+                .await
+            {
+                Ok(analyzer) => analyzer,
+                Err(e) => {
+                    let message = build_error_message(&e);
+                    if is_charge_locked_error(&e) {
+                        info!(
+                            "充电视频未充电，无法获取在线播放信息: page_id={}, bvid={}",
+                            video_info.page_id, video_info.bvid
+                        );
+                    } else {
+                        warn!("获取视频分析器失败: {:#}", e);
+                    }
+                    return Ok(fail(message));
+                }
             }
         }
     };
@@ -17263,7 +20232,7 @@ struct VideoPlayInfo {
 }
 
 async fn find_video_info(video_id: &str, db: &DatabaseConnection) -> Result<VideoPlayInfo> {
-    use crate::bilibili::bvid_to_aid;
+    use crate::bilibili::aid_from_bvid_or_av;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
     // 首先尝试作为分页ID查找
@@ -17282,7 +20251,7 @@ async fn find_video_info(video_id: &str, db: &DatabaseConnection) -> Result<Vide
                 return Ok(VideoPlayInfo {
                     page_id: page_record.id,
                     bvid: video_record.bvid.clone(),
-                    aid: bvid_to_aid(&video_record.bvid).to_string(),
+                    aid: aid_from_bvid_or_av(&video_record.bvid),
                     cid: page_record.cid.to_string(),
                     duration: page_record.duration,
                     title: format!("{} - {}", video_record.name, page_record.name),
@@ -17321,7 +20290,7 @@ async fn find_video_info(video_id: &str, db: &DatabaseConnection) -> Result<Vide
     Ok(VideoPlayInfo {
         page_id: first_page.id,
         bvid: video.bvid.clone(),
-        aid: bvid_to_aid(&video.bvid).to_string(),
+        aid: aid_from_bvid_or_av(&video.bvid),
         cid: first_page.cid.to_string(),
         duration: first_page.duration,
         title: video.name,
@@ -17338,6 +20307,7 @@ fn get_video_quality_description(quality: crate::bilibili::VideoQuality) -> Stri
         VideoQuality::Quality480p => "480P".to_string(),
         VideoQuality::Quality720p => "720P".to_string(),
         VideoQuality::Quality1080p => "1080P".to_string(),
+        VideoQuality::QualityAiRepair => "智能修复".to_string(),
         VideoQuality::Quality1080pPLUS => "1080P+".to_string(),
         VideoQuality::Quality1080p60 => "1080P60".to_string(),
         VideoQuality::Quality4k => "4K".to_string(),
@@ -17455,7 +20425,7 @@ pub async fn proxy_video_stream(
             anyhow::bail!("B站视频流返回错误状态: {}", status);
         }
 
-        let mut cmd = tokio::process::Command::new(crate::downloader::resolve_media_tool_path("ffmpeg"));
+        let mut cmd = crate::utils::process::tokio_command(crate::downloader::resolve_media_tool_path("ffmpeg"));
         cmd.args([
             "-hide_banner",
             "-loglevel",
@@ -18271,7 +21241,7 @@ async fn update_bangumi_video_path_in_database(
     let new_video_dir = Path::new(new_base_path);
 
     // 基于视频模型重新生成路径结构（使用番剧专用逻辑）
-    let new_video_path = if video.source_type == Some(1) {
+    let new_video_path = if bili_sync_entity::is_episode_source_type(video.source_type) {
         // 番剧使用专用的路径计算逻辑，与workflow.rs保持一致
 
         // 创建临时page模型用于格式化参数
@@ -18429,7 +21399,7 @@ async fn move_bangumi_files_to_new_path(
     let new_video_dir = Path::new(new_base_path);
 
     // 基于视频模型重新生成路径结构（使用番剧专用逻辑）
-    let new_video_path = if video.source_type == Some(1) {
+    let new_video_path = if bili_sync_entity::is_episode_source_type(video.source_type) {
         // 番剧使用专用的路径计算逻辑，与workflow.rs保持一致
 
         // 创建临时page模型用于格式化参数
@@ -18985,6 +21955,15 @@ async fn fetch_and_cache_season_title(season_id: &str) -> Option<String> {
     None
 }
 
+/// 外部平台（YouTube/抖音/TikTok）近七日每日新增视频统计行。
+#[derive(sea_orm::FromQueryResult, Debug)]
+struct ExternalDayCountRow {
+    day: String,
+    youtube_cnt: i64,
+    douyin_cnt: i64,
+    tiktok_cnt: i64,
+}
+
 /// 获取仪表盘数据
 #[utoipa::path(
     get,
@@ -18999,8 +21978,10 @@ async fn fetch_and_cache_season_title(season_id: &str) -> Option<String> {
 pub async fn get_dashboard_data(
     Extension(db): Extension<Arc<DatabaseConnection>>,
 ) -> Result<ApiResponse<crate::api::response::DashBoardResponse>, ApiError> {
-    let (enabled_favorites, enabled_collections, enabled_submissions, enabled_watch_later, enabled_bangumi,
-         total_favorites, total_collections, total_submissions, total_watch_later, total_bangumi, videos_by_day) = tokio::try_join!(
+    let (enabled_favorites, enabled_collections, enabled_submissions, enabled_watch_later, enabled_bangumi, enabled_pugv,
+         enabled_manga, total_favorites, total_collections, total_submissions, total_watch_later, total_bangumi,
+         total_pugv, total_manga,
+         youtube_sources, videos_by_day, external_day_rows) = tokio::try_join!(
         favorite::Entity::find()
             .filter(favorite::Column::Enabled.eq(true))
             .count(db.as_ref()),
@@ -19017,6 +21998,14 @@ pub async fn get_dashboard_data(
             .filter(video_source::Column::Type.eq(1))
             .filter(video_source::Column::Enabled.eq(true))
             .count(db.as_ref()),
+        video_source::Entity::find()
+            .filter(video_source::Column::Type.eq(2))
+            .filter(video_source::Column::Enabled.eq(true))
+            .count(db.as_ref()),
+        video_source::Entity::find()
+            .filter(video_source::Column::Type.eq(3))
+            .filter(video_source::Column::Enabled.eq(true))
+            .count(db.as_ref()),
         // 统计所有视频源（包括禁用的）
         favorite::Entity::find()
             .count(db.as_ref()),
@@ -19029,6 +22018,14 @@ pub async fn get_dashboard_data(
         video_source::Entity::find()
             .filter(video_source::Column::Type.eq(1))
             .count(db.as_ref()),
+        video_source::Entity::find()
+            .filter(video_source::Column::Type.eq(2))
+            .count(db.as_ref()),
+        video_source::Entity::find()
+            .filter(video_source::Column::Type.eq(3))
+            .count(db.as_ref()),
+        youtube_source::Entity::find()
+            .all(db.as_ref()),
         crate::api::response::DayCountPair::find_by_statement(sea_orm::Statement::from_string(
             db.get_database_backend(),
             // 用 SeaORM 太复杂了，直接写个裸 SQL
@@ -19055,19 +22052,114 @@ ORDER BY
     "
         ))
         .all(db.as_ref()),
+        // 外部平台（YouTube/抖音/TikTok）近七日新增视频，按天分组统计
+        ExternalDayCountRow::find_by_statement(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            "
+SELECT
+    dates.day AS day,
+    COALESCE(SUM(CASE WHEN s.source_type NOT LIKE 'tiktok%' AND s.source_type NOT LIKE 'douyin%' THEN 1 ELSE 0 END), 0) AS youtube_cnt,
+    COALESCE(SUM(CASE WHEN s.source_type LIKE 'douyin%' THEN 1 ELSE 0 END), 0) AS douyin_cnt,
+    COALESCE(SUM(CASE WHEN s.source_type LIKE 'tiktok%' THEN 1 ELSE 0 END), 0) AS tiktok_cnt
+FROM
+    (
+        SELECT
+            DATE('now', '-' || n || ' days', 'localtime') AS day
+        FROM
+            (
+                SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6
+            )
+    ) AS dates
+LEFT JOIN
+    you_tube_video yv ON DATE(yv.created_at) = dates.day
+LEFT JOIN
+    you_tube_source s ON yv.source_id = s.id
+GROUP BY
+    dates.day
+ORDER BY
+    dates.day;
+    "
+        ))
+        .all(db.as_ref()),
     )?;
+
+    // 拆分外部平台每日统计到各平台数组（日期顺序与 B 站查询一致）
+    let mut youtube_videos_by_day: Vec<crate::api::response::DayCountPair> = Vec::new();
+    let mut douyin_videos_by_day: Vec<crate::api::response::DayCountPair> = Vec::new();
+    let mut tiktok_videos_by_day: Vec<crate::api::response::DayCountPair> = Vec::new();
+    for row in external_day_rows {
+        youtube_videos_by_day.push(crate::api::response::DayCountPair {
+            day: row.day.clone(),
+            cnt: row.youtube_cnt,
+        });
+        douyin_videos_by_day.push(crate::api::response::DayCountPair {
+            day: row.day.clone(),
+            cnt: row.douyin_cnt,
+        });
+        tiktok_videos_by_day.push(crate::api::response::DayCountPair {
+            day: row.day,
+            cnt: row.tiktok_cnt,
+        });
+    }
+
+    let youtube_type_count = |source_type: &str| {
+        let matching = youtube_sources
+            .iter()
+            .filter(|source| source.source_type == source_type);
+        let total = matching.clone().count() as u64;
+        let enabled = matching.filter(|source| source.enabled).count() as u64;
+        (enabled, total)
+    };
+    let (enabled_youtube_subscriptions, total_youtube_subscriptions) = youtube_type_count("subscriptions");
+    let (enabled_youtube_channels, total_youtube_channels) = youtube_type_count("channel");
+    let (enabled_youtube_playlists, total_youtube_playlists) = youtube_type_count("playlist");
+    let (enabled_youtube_liked, total_youtube_liked) = youtube_type_count("liked");
+    let (enabled_youtube_watch_later, total_youtube_watch_later) = youtube_type_count("watch_later");
+    let (enabled_douyin_authors, total_douyin_authors) = youtube_type_count("douyin");
+    let (enabled_douyin_liked, total_douyin_liked) = youtube_type_count("douyin_liked");
+    let (enabled_douyin_collections, total_douyin_collections) = youtube_type_count("douyin_collection");
+    let (enabled_douyin_watch_later, total_douyin_watch_later) = youtube_type_count("douyin_watch_later");
+    let (enabled_douyin_theaters, total_douyin_theaters) = youtube_type_count("douyin_theater");
+    let (enabled_douyin_series, total_douyin_series) = youtube_type_count("douyin_series");
+    let (enabled_douyin_mixes, total_douyin_mixes) = youtube_type_count("douyin_mix");
+    let (enabled_tiktok_authors, total_tiktok_authors) = youtube_type_count("tiktok");
+    let (enabled_tiktok_liked, total_tiktok_liked) = youtube_type_count("tiktok_favorite");
+    let (enabled_tiktok_collections, total_tiktok_collections) = youtube_type_count("tiktok_collection");
+    let douyin_only = youtube_sources
+        .iter()
+        .filter(|source| source.source_type.starts_with("douyin"));
+    let total_douyin_sources = douyin_only.clone().count() as u64;
+    let enabled_douyin_sources = douyin_only.filter(|source| source.enabled).count() as u64;
+    let tiktok_only = youtube_sources
+        .iter()
+        .filter(|source| source.source_type.starts_with("tiktok"));
+    let total_tiktok_sources = tiktok_only.clone().count() as u64;
+    let enabled_tiktok_sources = tiktok_only.filter(|source| source.enabled).count() as u64;
+    let youtube_only = youtube_sources
+        .iter()
+        .filter(|source| !source.source_type.starts_with("douyin") && !source.source_type.starts_with("tiktok"));
+    let total_youtube_sources = youtube_only.clone().count() as u64;
+    let enabled_youtube_sources = youtube_only.filter(|source| source.enabled).count() as u64;
+    let enabled_external_sources = enabled_youtube_sources + enabled_douyin_sources + enabled_tiktok_sources;
+    let total_external_sources = total_youtube_sources + total_douyin_sources + total_tiktok_sources;
 
     // 获取监听状态信息
     let active_sources = enabled_favorites
         + enabled_collections
         + enabled_submissions
         + enabled_bangumi
-        + if enabled_watch_later > 0 { 1 } else { 0 };
+        + enabled_pugv
+        + enabled_manga
+        + if enabled_watch_later > 0 { 1 } else { 0 }
+        + enabled_external_sources;
     let total_all_sources = total_favorites
         + total_collections
         + total_submissions
         + total_bangumi
-        + if total_watch_later > 0 { 1 } else { 0 };
+        + total_pugv
+        + total_manga
+        + if total_watch_later > 0 { 1 } else { 0 }
+        + total_external_sources;
     let inactive_sources = total_all_sources - active_sources;
 
     // 从任务状态获取扫描时间信息
@@ -19091,15 +22183,262 @@ ORDER BY
         enabled_collections,
         enabled_submissions,
         enabled_bangumi,
+        enabled_pugv,
+        enabled_manga,
         enable_watch_later: enabled_watch_later > 0,
         total_favorites,
         total_collections,
         total_submissions,
         total_bangumi,
+        total_pugv,
+        total_manga,
         total_watch_later,
+        enabled_youtube_sources,
+        total_youtube_sources,
+        enabled_douyin_sources,
+        total_douyin_sources,
+        enabled_douyin_authors,
+        total_douyin_authors,
+        enabled_douyin_liked,
+        total_douyin_liked,
+        enabled_douyin_collections,
+        total_douyin_collections,
+        enabled_douyin_watch_later,
+        total_douyin_watch_later,
+        enabled_douyin_theaters,
+        total_douyin_theaters,
+        enabled_douyin_series,
+        total_douyin_series,
+        enabled_douyin_mixes,
+        total_douyin_mixes,
+        enabled_tiktok_sources,
+        total_tiktok_sources,
+        enabled_tiktok_authors,
+        total_tiktok_authors,
+        enabled_tiktok_liked,
+        total_tiktok_liked,
+        enabled_tiktok_collections,
+        total_tiktok_collections,
+        enabled_youtube_subscriptions,
+        total_youtube_subscriptions,
+        enabled_youtube_channels,
+        total_youtube_channels,
+        enabled_youtube_playlists,
+        total_youtube_playlists,
+        enabled_youtube_liked,
+        total_youtube_liked,
+        enabled_youtube_watch_later,
+        total_youtube_watch_later,
         videos_by_day,
+        youtube_videos_by_day,
+        douyin_videos_by_day,
+        tiktok_videos_by_day,
         monitoring_status,
     }))
+}
+
+/// 测试外源网络代理到谷歌官网的连通性。
+#[utoipa::path(
+    post,
+    path = "/api/proxy/test",
+    request_body = crate::api::request::TestProxyRequest,
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::TestProxyResponse>),
+    )
+)]
+pub async fn test_proxy_handler(
+    axum::Json(request): axum::Json<crate::api::request::TestProxyRequest>,
+) -> Result<ApiResponse<crate::api::response::TestProxyResponse>, ApiError> {
+    // 优先使用请求内临时代理（测试尚未保存的地址）；为空时使用当前保存的外源代理。
+    let proxy = request
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            crate::config::with_config(|bundle| {
+                let proxy = bundle.config.proxy.trim();
+                if !proxy.is_empty() {
+                    proxy.to_string()
+                } else {
+                    bundle.config.youtube_proxy.trim().to_string()
+                }
+            })
+        });
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    if !proxy.is_empty() {
+        builder = builder
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(&proxy).map_err(|error| ApiError::from(anyhow!("网络代理地址无效：{error}")))?);
+    }
+    let client = builder
+        .build()
+        .map_err(|error| ApiError::from(anyhow!("创建代理测试客户端失败：{error}")))?;
+    let started = std::time::Instant::now();
+    match client.get("https://www.google.com/").send().await {
+        Ok(response) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let status = response.status().as_u16();
+            let success = response.status().is_success() || response.status().is_redirection();
+            Ok(ApiResponse::ok(crate::api::response::TestProxyResponse {
+                success,
+                latency_ms,
+                status: Some(status),
+                error: if success {
+                    None
+                } else {
+                    Some(format!("谷歌官网返回 HTTP {status}"))
+                },
+            }))
+        }
+        Err(error) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            // 展开错误原因链，便于定位是代理握手、DNS、超时还是出口受限。
+            let mut detail = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(next) = source {
+                detail.push_str(" -> ");
+                detail.push_str(&next.to_string());
+                source = std::error::Error::source(next);
+            }
+            Ok(ApiResponse::ok(crate::api::response::TestProxyResponse {
+                success: false,
+                latency_ms,
+                status: None,
+                error: Some(detail),
+            }))
+        }
+    }
+}
+
+/// 获取数据库状态概览（设置页 → 数据库管理）。
+#[utoipa::path(
+    get,
+    path = "/api/database/status",
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::DatabaseStatusResponse>),
+    )
+)]
+pub async fn get_database_status(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+) -> Result<ApiResponse<crate::api::response::DatabaseStatusResponse>, ApiError> {
+    let status = crate::db_maintenance::database_status(&db).await?;
+    Ok(ApiResponse::ok(status))
+}
+
+/// 执行数据库维护操作（设置页 → 数据库管理）。
+#[utoipa::path(
+    post,
+    path = "/api/database/maintenance",
+    request_body = crate::api::request::DatabaseMaintenanceRequest,
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::DatabaseMaintenanceResponse>),
+    )
+)]
+pub async fn run_database_maintenance(
+    Extension(db): Extension<Arc<DatabaseConnection>>,
+    axum::Json(request): axum::Json<crate::api::request::DatabaseMaintenanceRequest>,
+) -> Result<ApiResponse<crate::api::response::DatabaseMaintenanceResponse>, ApiError> {
+    let response = crate::db_maintenance::run_maintenance(&db, request.action, request.keep_days).await?;
+    Ok(ApiResponse::ok(response))
+}
+
+/// 获取数据库备份列表（设置页 → 数据库管理）。
+#[utoipa::path(
+    get,
+    path = "/api/database/backups",
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::DatabaseBackupListResponse>),
+    )
+)]
+pub async fn get_database_backups() -> Result<ApiResponse<crate::api::response::DatabaseBackupListResponse>, ApiError> {
+    Ok(ApiResponse::ok(crate::db_maintenance::list_backups().await))
+}
+
+/// 安排数据库恢复（重启后生效）。
+#[utoipa::path(
+    post,
+    path = "/api/database/restore",
+    request_body = crate::api::request::RestoreDatabaseRequest,
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::DatabaseRestoreResponse>),
+    )
+)]
+pub async fn restore_database(
+    axum::Json(request): axum::Json<crate::api::request::RestoreDatabaseRequest>,
+) -> Result<ApiResponse<crate::api::response::DatabaseRestoreResponse>, ApiError> {
+    let response = crate::db_maintenance::restore_backup(&request.backup_file).await?;
+    Ok(ApiResponse::ok(response))
+}
+
+/// 上传外部备份包并安排恢复（重启后生效）。
+/// 请以 multipart 表单上传，字段名为 `file`。
+#[utoipa::path(
+    post,
+    path = "/api/database/restore-upload",
+    responses(
+        (status = 200, body = ApiResponse<crate::api::response::DatabaseRestoreResponse>),
+    )
+)]
+pub async fn restore_database_upload(
+    mut multipart: Multipart,
+) -> Result<ApiResponse<crate::api::response::DatabaseRestoreResponse>, ApiError> {
+    use tokio::io::AsyncWriteExt;
+    const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1GB
+
+    let mut uploaded: Option<(std::path::PathBuf, String)> = None;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|err| ApiError::bad_request(format!("读取上传数据失败：{err}")))?
+    {
+        let Some(field_name) = field.name() else { continue };
+        if field_name != "file" {
+            continue;
+        }
+        let original_name = field.file_name().unwrap_or("backup.sqlite").to_string();
+        let tmp_path = std::env::temp_dir().join(format!("bili-sync-db-import-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut out = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|err| ApiError::bad_request(format!("创建上传临时文件失败：{err}")))?;
+        let mut total: u64 = 0;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|err| ApiError::bad_request(format!("读取上传数据失败：{err}")))?
+        {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_UPLOAD_BYTES {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(ApiError::bad_request("上传的备份包过大（上限 1GB）"));
+            }
+            out.write_all(&chunk)
+                .await
+                .map_err(|err| ApiError::bad_request(format!("写入上传临时文件失败：{err}")))?;
+        }
+        out.flush()
+            .await
+            .map_err(|err| ApiError::bad_request(format!("写入上传临时文件失败：{err}")))?;
+        drop(out);
+        uploaded = Some((tmp_path, original_name));
+        break;
+    }
+
+    let Some((tmp_path, original_name)) = uploaded else {
+        return Err(ApiError::bad_request("未收到上传文件（表单字段名应为 file）"));
+    };
+
+    match crate::db_maintenance::import_backup(&tmp_path, &original_name).await {
+        Ok(response) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            Ok(ApiResponse::ok(response))
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            Err(ApiError::bad_request(err.to_string()))
+        }
+    }
 }
 
 /// 测试推送通知
@@ -19113,6 +22452,7 @@ ORDER BY
         (status = 500, description = "服务器内部错误", body = String)
     )
 )]
+
 pub async fn test_notification_handler(
     axum::Json(request): axum::Json<crate::api::request::TestNotificationRequest>,
 ) -> Result<ApiResponse<crate::api::response::TestNotificationResponse>, ApiError> {
@@ -19489,8 +22829,7 @@ pub async fn update_notification_config(
                 webhook_synology_chat_template,
             )
             .map_err(ApiError::from)?;
-            notification_config.webhook_synology_chat_template =
-                Some(webhook_synology_chat_template.to_string());
+            notification_config.webhook_synology_chat_template = Some(webhook_synology_chat_template.to_string());
         }
         updated = true;
     }
@@ -20141,7 +23480,7 @@ pub async fn update_video_source_keyword_filters(
                 ),
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             let record = video_source::Entity::find_by_id(id)
                 .one(&txn)
                 .await?
@@ -20166,12 +23505,15 @@ pub async fn update_video_source_keyword_filters(
             crate::api::response::UpdateKeywordFiltersResponse {
                 success: true,
                 source_id: id,
-                source_type: "bangumi".to_string(),
+                source_type: source_type.to_string(),
                 blacklist_count,
                 whitelist_count,
                 message: format!(
-                    "番剧 {} 的关键词过滤器已更新，黑名单 {} 个，白名单 {} 个",
-                    record.name, blacklist_count, whitelist_count
+                    "{} {} 的关键词过滤器已更新，黑名单 {} 个，白名单 {} 个",
+                    bili_source_type_label(&source_type),
+                    record.name,
+                    blacklist_count,
+                    whitelist_count
                 ),
             }
         }
@@ -20393,7 +23735,7 @@ pub async fn get_video_source_keyword_filters(
                 legacy_mode: record.keyword_filter_mode,
             }
         }
-        "bangumi" => {
+        "bangumi" | "pugv" | "manga" => {
             let record = video_source::Entity::find_by_id(id)
                 .one(db.as_ref())
                 .await?
@@ -20528,7 +23870,7 @@ pub async fn clear_ai_rename_cache_for_source(
     post,
     path = "/api/{source_type}/{id}/ai-rename-history",
     params(
-        ("source_type" = String, Path, description = "视频源类型 (collection/favorite/submission/watch_later/bangumi)"),
+        ("source_type" = String, Path, description = "视频源类型 (collection/favorite/submission/watch_later/bangumi/youtube/douyin)"),
         ("id" = i32, Path, description = "视频源ID"),
     ),
     request_body = crate::api::response::BatchRenameRequest,
@@ -20541,127 +23883,81 @@ pub async fn ai_rename_history(
     Path((source_type, id)): Path<(String, i32)>,
     Json(req): Json<crate::api::response::BatchRenameRequest>,
 ) -> Result<ApiResponse<crate::api::response::BatchRenameResponse>, ApiError> {
-    use crate::task::{pause_scanning, resume_scanning};
-    use crate::utils::ai_rename::{batch_rename_history_files, AiRenameConfig};
+    // 批量 AI 重命名一个视频源可能要几分钟到几十分钟，不能占用 HTTP 请求：这里只做参数
+    // 校验并把任务写入队列，然后立即返回；真正的扫描与 AI 调用在任务队列里串行执行，
+    // 客户端断开连接也不会再丢弃任务。
+    use crate::task::{enqueue_ai_rename_history_task, process_ai_rename_history_tasks};
 
-    // 扫描恢复守卫，确保函数退出时恢复扫描
-    struct ScanResumeGuard {
-        paused: bool,
-    }
-    impl Drop for ScanResumeGuard {
-        fn drop(&mut self) {
-            if self.paused {
-                info!("AI批量重命名结束，恢复扫描任务...");
-                resume_scanning();
-            }
-        }
-    }
-
-    // 获取全局配置
     let config = crate::config::reload_config();
-    let ai_config: AiRenameConfig = config.ai_rename.clone();
-
-    // 检查全局 AI 重命名是否启用
-    if !ai_config.enabled {
+    if !config.ai_rename.enabled {
         return Ok(ApiResponse::ok(crate::api::response::BatchRenameResponse {
             success: false,
             renamed_count: 0,
             skipped_count: 0,
             failed_count: 0,
+            queued: false,
             message: "AI 重命名功能未启用，请在系统设置中开启".to_string(),
         }));
     }
 
-    // 暂停扫描任务，避免重命名过程中发生冲突
-    info!("AI批量重命名开始，暂停扫描任务...");
-    pause_scanning().await;
-    let _guard = ScanResumeGuard { paused: true };
-
-    // 构建 source_key
-    let source_key = format!("{}_{}", source_type, id);
-
-    // 根据 source_type 获取视频源配置和视频列表
-    let (video_prompt, audio_prompt, videos, flat_folder, source_rename_parent_dir) = match source_type.as_str() {
+    // 校验视频源存在，并取出「是否重命名上级目录」的源级默认值
+    let source_rename_parent_dir = match source_type.as_str() {
         "collection" => {
-            let source = collection::Entity::find_by_id(id)
+            collection::Entity::find_by_id(id)
                 .one(db.as_ref())
                 .await?
-                .ok_or_else(|| anyhow!("未找到指定的合集"))?;
-
-            // 获取该合集下所有视频及其分页
-            let videos_with_pages = get_videos_with_pages_for_source(db.as_ref(), "collection", id).await?;
-
-            (
-                source.ai_rename_video_prompt,
-                source.ai_rename_audio_prompt,
-                videos_with_pages,
-                source.flat_folder,
-                source.ai_rename_rename_parent_dir,
-            )
+                .ok_or_else(|| anyhow!("未找到指定的合集"))?
+                .ai_rename_rename_parent_dir
         }
         "favorite" => {
-            let source = favorite::Entity::find_by_id(id)
+            favorite::Entity::find_by_id(id)
                 .one(db.as_ref())
                 .await?
-                .ok_or_else(|| anyhow!("未找到指定的收藏夹"))?;
-
-            let videos_with_pages = get_videos_with_pages_for_source(db.as_ref(), "favorite", id).await?;
-
-            (
-                source.ai_rename_video_prompt,
-                source.ai_rename_audio_prompt,
-                videos_with_pages,
-                source.flat_folder,
-                source.ai_rename_rename_parent_dir,
-            )
+                .ok_or_else(|| anyhow!("未找到指定的收藏夹"))?
+                .ai_rename_rename_parent_dir
         }
         "submission" => {
-            let source = submission::Entity::find_by_id(id)
+            submission::Entity::find_by_id(id)
                 .one(db.as_ref())
                 .await?
-                .ok_or_else(|| anyhow!("未找到指定的UP主投稿"))?;
-
-            let videos_with_pages = get_videos_with_pages_for_source(db.as_ref(), "submission", id).await?;
-
-            (
-                source.ai_rename_video_prompt,
-                source.ai_rename_audio_prompt,
-                videos_with_pages,
-                source.flat_folder,
-                source.ai_rename_rename_parent_dir,
-            )
+                .ok_or_else(|| anyhow!("未找到指定的UP主投稿"))?
+                .ai_rename_rename_parent_dir
         }
         "watch_later" => {
-            let source = watch_later::Entity::find_by_id(id)
+            watch_later::Entity::find_by_id(id)
                 .one(db.as_ref())
                 .await?
-                .ok_or_else(|| anyhow!("未找到指定的稍后观看"))?;
-
-            let videos_with_pages = get_videos_with_pages_for_source(db.as_ref(), "watch_later", id).await?;
-
-            (
-                source.ai_rename_video_prompt,
-                source.ai_rename_audio_prompt,
-                videos_with_pages,
-                source.flat_folder,
-                source.ai_rename_rename_parent_dir,
-            )
+                .ok_or_else(|| anyhow!("未找到指定的稍后观看"))?
+                .ai_rename_rename_parent_dir
         }
-        "bangumi" => {
-            let source = video_source::Entity::find_by_id(id)
+        "bangumi" | "pugv" | "manga" => {
+            video_source::Entity::find_by_id(id)
                 .one(db.as_ref())
                 .await?
-                .ok_or_else(|| anyhow!("未找到指定的番剧"))?;
-
-            let videos_with_pages = get_videos_with_pages_for_source(db.as_ref(), "bangumi", id).await?;
-
-            (
-                source.ai_rename_video_prompt,
-                source.ai_rename_audio_prompt,
-                videos_with_pages,
-                source.flat_folder,
-                source.ai_rename_rename_parent_dir,
-            )
+                .ok_or_else(|| anyhow!("未找到指定的番剧"))?
+                .ai_rename_rename_parent_dir
+        }
+        "youtube" | "douyin" | "tiktok" => {
+            let platform_label = if source_type == "douyin" {
+                "抖音"
+            } else if source_type == "tiktok" {
+                "TikTok"
+            } else {
+                "YouTube"
+            };
+            let source = youtube_source::Entity::find_by_id(id)
+                .one(db.as_ref())
+                .await?
+                .ok_or_else(|| anyhow!("未找到指定的{platform_label}视频源"))?;
+            let actual_platform = if source.source_type.starts_with("douyin") {
+                "douyin"
+            } else {
+                "youtube"
+            };
+            if actual_platform != source_type {
+                return Err(anyhow!("视频源平台不匹配").into());
+            }
+            source.ai_rename_rename_parent_dir
         }
         _ => {
             return Ok(ApiResponse::ok(crate::api::response::BatchRenameResponse {
@@ -20669,156 +23965,599 @@ pub async fn ai_rename_history(
                 renamed_count: 0,
                 skipped_count: 0,
                 failed_count: 0,
+                queued: false,
                 message: format!("不支持的视频源类型: {}", source_type),
             }));
         }
     };
 
-    // 如果请求中提供了自定义提示词，则优先使用请求中的提示词
-    let video_prompt = if !req.video_prompt.is_empty() {
-        req.video_prompt.clone()
-    } else {
-        video_prompt
+    // 入队时把请求里的可选开关解析成确定值（None 回退到全局配置），执行阶段不再依赖请求对象
+    let task = crate::task::ai_rename_queue::AiRenameHistoryTask {
+        source_type: source_type.clone(),
+        source_id: id,
+        task_id: uuid::Uuid::new_v4().to_string(),
+        video_prompt: req.video_prompt.clone(),
+        audio_prompt: req.audio_prompt.clone(),
+        enable_multi_page: req.enable_multi_page.unwrap_or(config.ai_rename.enable_multi_page),
+        enable_collection: req.enable_collection.unwrap_or(config.ai_rename.enable_collection),
+        enable_bangumi: req.enable_bangumi.unwrap_or(config.ai_rename.enable_bangumi),
+        rename_parent_dir: req.rename_parent_dir.unwrap_or(source_rename_parent_dir),
     };
-    let audio_prompt = if !req.audio_prompt.is_empty() {
-        req.audio_prompt.clone()
+    let source_key = task.source_key();
+    let queued = enqueue_ai_rename_history_task(task, db.as_ref()).await?;
+
+    if queued {
+        info!("[{}] AI 批量重命名任务已入队，将在后台继续执行", source_key);
+        // 入队后立即尝试拉起一次执行（is_processing 防重入，重复 spawn 安全）
+        tokio::spawn(process_ai_rename_history_tasks(db.clone()));
     } else {
-        audio_prompt
+        info!("[{}] 该视频源已有 AI 批量重命名任务在队列中，忽略本次请求", source_key);
+    }
+
+    let message = if queued {
+        format!("AI 批量重命名任务已加入队列，将在后台继续执行（{}）", source_key)
+    } else {
+        format!("该视频源已有 AI 批量重命名任务在队列中（{}）", source_key)
     };
 
-    // 如果请求中提供了高级选项，则覆盖全局配置
-    let mut ai_config = ai_config;
-    if let Some(enable_multi_page) = req.enable_multi_page {
-        ai_config.enable_multi_page = enable_multi_page;
-    }
-    if let Some(enable_collection) = req.enable_collection {
-        ai_config.enable_collection = enable_collection;
-    }
-    if let Some(enable_bangumi) = req.enable_bangumi {
-        ai_config.enable_bangumi = enable_bangumi;
-    }
-    ai_config.rename_parent_dir = req.rename_parent_dir.unwrap_or(source_rename_parent_dir);
+    Ok(ApiResponse::ok(crate::api::response::BatchRenameResponse {
+        success: true,
+        renamed_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        queued,
+        message,
+    }))
+}
 
-    if videos.is_empty() {
-        return Ok(ApiResponse::ok(crate::api::response::BatchRenameResponse {
-            success: true,
-            renamed_count: 0,
-            skipped_count: 0,
-            failed_count: 0,
-            message: "该视频源没有已下载的视频".to_string(),
-        }));
-    }
+#[cfg(test)]
+mod delete_during_scan_tests {
+    use super::*;
+    use bili_sync_migration::{Migrator, MigratorTrait};
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Set, SqlxSqliteConnector, Statement};
+    use std::fs;
+    use std::path::PathBuf;
+    use tokio::time::{timeout, Duration};
 
-    info!("[{}] 开始批量 AI 重命名，共 {} 个视频", source_key, videos.len());
-
-    // 记录使用的提示词（便于调试）
-    if !video_prompt.is_empty() {
-        info!("[{}] 视频提示词: {}", source_key, video_prompt);
-    }
-    if !audio_prompt.is_empty() {
-        info!("[{}] 音频提示词: {}", source_key, audio_prompt);
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("bili-sync-delete-round-{}-{}", prefix, uuid::Uuid::new_v4()));
+        dir
     }
 
-    // 执行批量重命名
-    let result = batch_rename_history_files(
-        db.as_ref(),
-        &source_key,
-        videos,
-        &ai_config,
-        &video_prompt,
-        &audio_prompt,
-        flat_folder,
-    )
-    .await;
+    async fn create_test_db(prefix: &str) -> Arc<DatabaseConnection> {
+        let dir = unique_temp_dir(prefix);
+        fs::create_dir_all(&dir).expect("应能创建临时数据库目录");
+        let db_path = dir.join("data.sqlite");
 
-    match result {
-        Ok(batch_result) => {
-            notify_videos_changed();
-            Ok(ApiResponse::ok(crate::api::response::BatchRenameResponse {
-                success: true,
-                renamed_count: batch_result.renamed_count,
-                skipped_count: batch_result.skipped_count,
-                failed_count: batch_result.failed_count,
-                message: format!(
-                    "批量重命名完成：重命名 {} 个，跳过 {} 个，失败 {} 个",
-                    batch_result.renamed_count, batch_result.skipped_count, batch_result.failed_count
-                ),
-            }))
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("应能连接测试数据库");
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
+        Migrator::up(&db, None).await.expect("应能完成测试数据库迁移");
+        db.execute(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "ALTER TABLE page ADD COLUMN ai_renamed INTEGER DEFAULT 0",
+        ))
+        .await
+        .ok();
+        Arc::new(db)
+    }
+
+    async fn insert_test_submission(db: &DatabaseConnection, id: i32, upper_name: &str) {
+        submission::ActiveModel {
+            id: Set(id),
+            upper_id: Set(1000 + i64::from(id)),
+            upper_name: Set(upper_name.to_string()),
+            path: Set(format!("/tmp/submission-{id}")),
+            created_at: Set("2026-03-28 00:00:00".to_string()),
+            latest_row_at: Set("2026-03-28 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            filter_option: Set(None),
+            selected_videos: Set(None),
+            keyword_filters: Set(None),
+            keyword_filter_mode: Set(None),
+            blacklist_keywords: Set(None),
+            whitelist_keywords: Set(None),
+            keyword_case_sensitive: Set(false),
+            min_duration_seconds: Set(None),
+            max_duration_seconds: Set(None),
+            published_after: Set(None),
+            published_before: Set(None),
+            audio_only: Set(false),
+            audio_only_m4a_only: Set(false),
+            flat_folder: Set(false),
+            split_chapters_after_download: Set(false),
+            download_charge_videos: Set(true),
+            download_danmaku: Set(true),
+            download_subtitle: Set(true),
+            download_ai_subtitle: Set(true),
+            ai_subtitle_language: Set("zh-CN".to_string()),
+            ai_rename: Set(false),
+            ai_rename_video_prompt: Set(String::new()),
+            ai_rename_audio_prompt: Set(String::new()),
+            ai_rename_enable_multi_page: Set(false),
+            ai_rename_enable_collection: Set(false),
+            ai_rename_enable_bangumi: Set(false),
+            ai_rename_rename_parent_dir: Set(false),
+            use_dynamic_api: Set(false),
+            dynamic_api_full_synced: Set(false),
+            last_scan_at: Set(None),
+            next_scan_at: Set(None),
+            no_update_streak: Set(0),
         }
-        Err(e) => {
-            error!("[{}] 批量重命名失败: {}", source_key, e);
-            Ok(ApiResponse::ok(crate::api::response::BatchRenameResponse {
-                success: false,
-                renamed_count: 0,
-                skipped_count: 0,
-                failed_count: 0,
-                message: format!("批量重命名失败: {}", e),
-            }))
+        .insert(db)
+        .await
+        .expect("应能插入测试投稿源");
+    }
+
+    /// 复现扫描空窗期（外源扫描结束、B 站扫描尚未开始的 `is_scanning() == false` 时段）删除 UP 源：
+    /// `round_active` 仍为 true，删除必须加入队列等待整轮扫描结束，不能直删后又让源循环 upsert 复活。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn delete_source_during_round_active_gap_is_queued_and_processed_after_round() {
+        // 全局删除队列在并行测试间共享；这里独占排队态，避免其它测试的 pending 任务
+        // 让本测试的删除请求命中「该视频源删除任务正在处理中」分支。
+        let queue_guard = GLOBAL_TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_global_delete_queues().await;
+
+        let db = create_test_db("gap-1").await;
+        insert_test_submission(db.as_ref(), 1, "测试UP").await;
+
+        let controller = crate::task::TASK_CONTROLLER.as_ref();
+        controller.set_scanning(false);
+        let round_guard = controller.round_active_guard();
+        assert!(crate::task::is_round_active());
+
+        let response = delete_video_source(
+            Extension(db.clone()),
+            Path(("submission".to_string(), 1)),
+            Query(crate::api::request::DeleteVideoSourceRequest {
+                delete_local_files: false,
+            }),
+        )
+        .await
+        .expect("扫描空窗期删除请求应成功返回")
+        .into_data();
+
+        assert!(response.success);
+        assert!(
+            response.message.contains("正在扫描中") && response.message.contains("加入队列"),
+            "扫描空窗期删除应入队而不是直删，实际消息: {}",
+            response.message
+        );
+        assert!(
+            submission::Entity::find_by_id(1)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some(),
+            "round_active 期间不允许直接删除源，必须等整轮扫描结束"
+        );
+
+        drop(round_guard);
+        assert!(!crate::task::is_round_active());
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if submission::Entity::find_by_id(1)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("整轮扫描结束后，入队的删除任务应自动执行并删除该 UP 源");
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if crate::task::DELETE_TASK_QUEUE.queue_length().await == 0
+                    && !crate::task::DELETE_TASK_QUEUE.is_processing()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("删除队列应在任务完成后恢复空闲");
+        drain_global_delete_queues().await;
+        drop(queue_guard);
+    }
+
+    #[tokio::test]
+    async fn delete_video_source_record_exists_tracks_removed_submission() {
+        let db = create_test_db("exists-1").await;
+        insert_test_submission(db.as_ref(), 7, "测试UP").await;
+
+        assert!(delete_video_source_record_exists(db.as_ref(), "submission", 7)
+            .await
+            .unwrap());
+        submission::Entity::delete_by_id(7).exec(db.as_ref()).await.unwrap();
+        assert!(!delete_video_source_record_exists(db.as_ref(), "submission", 7)
+            .await
+            .unwrap());
+    }
+
+    async fn insert_test_video(db: &DatabaseConnection, id: i32, title: &str) {
+        let test_time = chrono::DateTime::from_timestamp(1_640_995_200, 0).unwrap().naive_utc();
+        video::ActiveModel {
+            id: Set(id),
+            collection_id: Set(None),
+            favorite_id: Set(None),
+            watch_later_id: Set(None),
+            submission_id: Set(Some(1)),
+            source_id: Set(None),
+            source_type: Set(Some(4)),
+            upper_id: Set(2000 + i64::from(id)),
+            upper_name: Set("测试UP".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(None),
+            name: Set(title.to_string()),
+            path: Set(format!("/tmp/video-{id}")),
+            category: Set(1),
+            bvid: Set(format!("BV{id:010}")),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(test_time),
+            pubtime: Set(test_time),
+            favtime: Set(test_time),
+            download_status: Set(0),
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(Some(true)),
+            created_at: Set("2026-03-28 00:00:00".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(false),
+            cid: Set(None),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
+        .insert(db)
+        .await
+        .expect("应能插入测试视频");
+    }
+
+    /// 端到端复现用户报障「扫描中删 UP 源，扫描完队列跑完还没删掉」：
+    /// 空窗期（round_active=true）删除请求被入队 → 扫描源循环的快照里仍有该源 → 源处理前的存在性检查
+    /// 必须跳过它，不能经 video_source_from / submission_from 把它以新 id upsert 回来；整轮结束后
+    /// waiter 自动执行删除，源与视频都被清掉。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn deleting_submission_in_scan_gap_is_not_resurrected_by_source_loop() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        // 全局删除队列在并行测试间共享；这里独占排队态，避免其它测试残留的 pending 任务让本测试
+        // 的删除请求命中「该视频源删除任务正在处理中」分支。
+        let queue_guard = GLOBAL_TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_global_delete_queues().await;
+
+        let db = create_test_db("gap-resurrect").await;
+        insert_test_submission(db.as_ref(), 1, "扫描中的UP").await;
+        insert_test_video(db.as_ref(), 1, "扫描中的视频").await;
+
+        let controller = crate::task::TASK_CONTROLLER.as_ref();
+        controller.set_scanning(false);
+        let round_guard = controller.round_active_guard();
+
+        // 1) 空窗期删除请求：必须入队、不能直删
+        let response = delete_video_source(
+            Extension(db.clone()),
+            Path(("submission".to_string(), 1)),
+            Query(crate::api::request::DeleteVideoSourceRequest {
+                delete_local_files: false,
+            }),
+        )
+        .await
+        .expect("空窗期删除请求应成功返回")
+        .into_data();
+        assert!(response.success);
+        assert!(
+            response.message.contains("正在扫描中"),
+            "空窗期删除应入队等待扫描结束，实际消息: {}",
+            response.message
+        );
+        assert!(
+            submission::Entity::find_by_id(1)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some(),
+            "扫描中不允许直删，应等待整轮结束"
+        );
+
+        // 2) 模拟源循环拿到本轮快照后，处理该源前的存在性检查（修复 B 的守卫）
+        let still_exists = delete_video_source_record_exists(db.as_ref(), "submission", 1)
+            .await
+            .unwrap();
+        assert!(still_exists, "删除任务尚未执行，源行仍在，源循环此时应继续按快照处理");
+
+        // 3) 扫描结束：释放 round_active，waiter 应自动执行入队的删除
+        drop(round_guard);
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if submission::Entity::find_by_id(1)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("整轮扫描结束后删除任务应自动执行");
+
+        // 4) 模拟源循环在源已删后继续尝试处理：存在性检查必须为 false，从而跳过
+        let after_delete = delete_video_source_record_exists(db.as_ref(), "submission", 1)
+            .await
+            .unwrap();
+        assert!(!after_delete, "源已删除，源循环必须跳过，不能 upsert 复活");
+
+        // 5) 确认视频也被清理（submission 删除会清掉归属它的视频）
+        assert!(
+            video::Entity::find_by_id(1).one(db.as_ref()).await.unwrap().is_none(),
+            "删除 UP 源后关联视频应被清理"
+        );
+        // 6) SSE 快照应推成空列表（前端收到后会移除该源）
+        let app = Router::new()
+            .route("/video-sources/live", get(stream_video_sources))
+            .layer(Extension(db.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut resp = reqwest::Client::new()
+            .get(format!("http://{addr}/video-sources/live"))
+            .send()
+            .await
+            .expect("应能建立视频源 SSE 连接");
+        let mut buffer = String::new();
+        let mut last_sources: Option<serde_json::Value> = None;
+        while last_sources.is_none() {
+            let chunk = timeout(Duration::from_secs(10), resp.chunk())
+                .await
+                .expect("等待 SSE 数据超时")
+                .expect("SSE 连接异常")
+                .expect("SSE 连接已关闭");
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(index) = buffer.find("\r\n\r\n").or_else(|| buffer.find("\n\n")) {
+                let sep_len = if buffer[index..].starts_with("\r\n\r\n") { 4 } else { 2 };
+                let block = buffer[..index].replace("\r\n", "\n");
+                buffer = buffer[index + sep_len..].to_string();
+                if block.contains("event: sources") {
+                    let data = block
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim_start)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    last_sources = serde_json::from_str(&data).ok();
+                    break;
+                }
+            }
+        }
+        server.abort();
+        let snapshot = last_sources.expect("应收到 sources 事件");
+        assert_eq!(
+            snapshot["submission"].as_array().map(|items| items.len()),
+            Some(0),
+            "SSE 快照里不应再有被删除的 UP 源: {}",
+            snapshot
+        );
+        drain_global_delete_queues().await;
+        drop(queue_guard);
+    }
+
+    static GLOBAL_TEST_QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 把全局删除队列/任务状态清到「空闲且无 pending」的确定状态，供端到端测试独占使用。
+    async fn drain_global_delete_queues() {
+        let queue = crate::task::DELETE_TASK_QUEUE.as_ref();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let busy = queue.is_processing() || queue.queue_length().await > 0;
+            if !busy {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        queue.set_current_task(None).await;
     }
 }
 
-/// 获取视频源下所有已下载视频及其分页
-async fn get_videos_with_pages_for_source(
-    db: &DatabaseConnection,
-    source_type: &str,
-    source_id: i32,
-) -> Result<Vec<(video::Model, Vec<page::Model>)>> {
-    // 根据源类型查询视频（按发布时间正序排列，便于AI生成连续的集数编号）
-    let videos = match source_type {
-        "collection" => {
-            video::Entity::find()
-                .filter(video::Column::CollectionId.eq(source_id))
-                .order_by_asc(video::Column::Pubtime)
-                .all(db)
-                .await?
-        }
-        "favorite" => {
-            video::Entity::find()
-                .filter(video::Column::FavoriteId.eq(source_id))
-                .order_by_asc(video::Column::Pubtime)
-                .all(db)
-                .await?
-        }
-        "submission" => {
-            video::Entity::find()
-                .filter(video::Column::SubmissionId.eq(source_id))
-                .order_by_asc(video::Column::Pubtime)
-                .all(db)
-                .await?
-        }
-        "watch_later" => {
-            video::Entity::find()
-                .filter(video::Column::WatchLaterId.eq(source_id))
-                .order_by_asc(video::Column::Pubtime)
-                .all(db)
-                .await?
-        }
-        "bangumi" => {
-            video::Entity::find()
-                .filter(video::Column::SourceId.eq(source_id))
-                .order_by_asc(video::Column::Pubtime)
-                .all(db)
-                .await?
-        }
-        _ => return Err(anyhow!("不支持的视频源类型: {}", source_type)),
-    };
+#[cfg(test)]
+mod staging_cleanup_tests {
+    use super::*;
 
-    // 获取每个视频的已下载分页
-    let mut result = Vec::new();
-    for video_model in videos {
-        // 查询已下载的分页（download_status > 0 表示至少有部分下载完成）
-        let pages = page::Entity::find()
-            .filter(page::Column::VideoId.eq(video_model.id))
-            .filter(page::Column::DownloadStatus.gt(0))
-            .filter(page::Column::Path.is_not_null())
-            .all(db)
-            .await?;
-
-        if !pages.is_empty() {
-            result.push((video_model, pages));
-        }
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
     }
 
-    Ok(result)
+    #[test]
+    fn staging_cleanup_target_stays_inside_root() {
+        let root = std::path::Path::new("/mnt/staging");
+        assert!(is_staging_cleanup_target(
+            std::path::Path::new("/mnt/staging/a/b.mp4"),
+            root
+        ));
+        assert!(!is_staging_cleanup_target(
+            std::path::Path::new("/mnt/other/b.mp4"),
+            root
+        ));
+        assert!(!is_staging_cleanup_target(root, root));
+        assert!(!is_staging_cleanup_target(
+            std::path::Path::new("rel/staging/a.mp4"),
+            std::path::Path::new("rel/staging")
+        ));
+    }
+
+    #[test]
+    fn staging_cleanup_skips_synology_index_entries() {
+        assert!(should_skip_staging_cleanup_entry(std::ffi::OsStr::new("@eaDir")));
+        assert!(!should_skip_staging_cleanup_entry(std::ffi::OsStr::new(
+            "normal.tmp_video"
+        )));
+    }
+
+    #[test]
+    fn staging_cleanup_roots_dedup_and_skip_relative() {
+        let config = crate::config::Config {
+            download_staging_dir: Some(PathBuf::from("/mnt/current")),
+            download_staging_previous_dirs: vec![
+                PathBuf::from("/mnt/current"),
+                PathBuf::from("rel/old"),
+                PathBuf::from("/mnt/old-a"),
+                PathBuf::from("/mnt/old-a"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            staging_cleanup_roots(&config),
+            vec![PathBuf::from("/mnt/current"), PathBuf::from("/mnt/old-a")]
+        );
+    }
+
+    #[test]
+    fn remaining_previous_staging_dirs_drops_cleaned_roots() {
+        let previous = vec![PathBuf::from("/mnt/old-a"), PathBuf::from("/mnt/old-b")];
+        let cleaned = vec![PathBuf::from("/mnt/old-a")];
+        assert_eq!(
+            remaining_previous_staging_dirs(&previous, &cleaned),
+            vec![PathBuf::from("/mnt/old-b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_staging_root_removes_files_and_keeps_root() {
+        let root = unique_temp_dir("bili-sync-staging-cleanup");
+        let nested = root.join("0123456789abcdef");
+        tokio::fs::create_dir_all(&nested).await.expect("创建测试目录");
+        tokio::fs::write(nested.join("old.tmp_video"), vec![0u8; 1024])
+            .await
+            .expect("写入测试文件");
+        tokio::fs::write(root.join("left.mp4"), vec![0u8; 2048])
+            .await
+            .expect("写入测试文件");
+        let ea_dir = root.join("@eaDir");
+        tokio::fs::create_dir_all(&ea_dir).await.expect("创建索引目录");
+        tokio::fs::write(ea_dir.join("thumb.jpg"), b"index")
+            .await
+            .expect("写索引文件");
+
+        let (removed_files, removed_bytes) = clean_staging_root(&root).await;
+
+        assert_eq!(removed_files, 2);
+        assert_eq!(removed_bytes, 3072);
+        assert!(root.exists(), "暂存根目录本身必须保留");
+        assert!(!nested.exists(), "暂存子目录应当被清空并删除");
+        assert!(ea_dir.join("thumb.jpg").exists(), "群晖索引目录不能删除");
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn clean_staging_root_ignores_missing_and_relative_roots() {
+        let missing = unique_temp_dir("bili-sync-staging-missing");
+        assert_eq!(clean_staging_root(&missing).await, (0, 0));
+        assert_eq!(clean_staging_root(std::path::Path::new("rel/staging")).await, (0, 0));
+    }
+
+    #[test]
+    fn staging_cleanup_roots_include_auto_staging_dirs() {
+        let config = crate::config::Config {
+            download_staging_dir: Some(PathBuf::from("/mnt/current")),
+            download_staging_auto_dirs: vec![PathBuf::from("/mnt/auto"), PathBuf::from("rel/auto")],
+            ..Default::default()
+        };
+        assert_eq!(
+            staging_cleanup_roots(&config),
+            vec![PathBuf::from("/mnt/current"), PathBuf::from("/mnt/auto")]
+        );
+    }
+
+    #[test]
+    fn remaining_auto_staging_dirs_drops_cleaned_roots() {
+        let auto = vec![PathBuf::from("/mnt/auto-a"), PathBuf::from("/mnt/auto-b")];
+        let cleaned = vec![PathBuf::from("/mnt/auto-a")];
+        assert_eq!(
+            remaining_auto_staging_dirs(&auto, &cleaned),
+            vec![PathBuf::from("/mnt/auto-b")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod credential_clear_tests {
+    use super::*;
+
+    #[test]
+    fn credential_clear_message_is_idempotent() {
+        assert_eq!(credential_clear_message("YouTube", true), "已删除YouTube登录凭证");
+        let empty = credential_clear_message("抖音", false);
+        assert!(
+            empty.contains("本就没有可删除的凭证"),
+            "无凭证时提示要说明幂等：{empty}"
+        );
+        assert!(empty.contains("抖音"));
+    }
+
+    #[test]
+    fn credential_clear_response_serializes_expected_fields() {
+        let response = CredentialClearResponse {
+            platform: "tiktok".to_string(),
+            logged_in: false,
+            message: credential_clear_message("TikTok", true),
+        };
+        let value = serde_json::to_value(&response).expect("序列化失败");
+        assert_eq!(value["platform"], "tiktok");
+        assert_eq!(value["logged_in"], false);
+        assert_eq!(value["message"], "已删除TikTok登录凭证");
+    }
+
+    #[test]
+    fn credential_store_has_any_handles_empty_and_unknown_keys() {
+        assert!(!credential_store_has_any(&[]));
+        assert!(!credential_store_has_any(&["definitely-not-a-credential-key"]));
+    }
 }

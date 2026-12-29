@@ -1,6 +1,8 @@
+pub mod ai_rename_queue;
 mod http_server;
 pub mod video_downloader;
 
+pub use ai_rename_queue::{AiRenameHistoryTask, AiRenameHistoryTaskQueue};
 pub use http_server::http_server;
 pub use video_downloader::{credential_refresh_scheduler, video_downloader};
 
@@ -78,6 +80,7 @@ pub struct UpdateConfigTask {
     pub parallel_download_enabled: Option<bool>,
     pub parallel_download_threads: Option<usize>,
     pub parallel_download_use_aria2: Option<bool>,
+    pub parallel_download_googlevideo_max_connections: Option<usize>,
     // 视频质量设置
     pub video_max_quality: Option<String>,
     pub video_min_quality: Option<String>,
@@ -88,6 +91,7 @@ pub struct UpdateConfigTask {
     pub no_dolby_audio: Option<bool>,
     pub no_hdr: Option<bool>,
     pub no_hires: Option<bool>,
+    pub prefer_douyin_original: Option<bool>,
     // 弹幕设置
     pub danmaku_duration: Option<f64>,
     pub danmaku_font: Option<String>,
@@ -141,12 +145,22 @@ pub struct UpdateConfigTask {
     pub large_source_playurl_limit: Option<usize>,
     pub large_source_playurl_duration_ms: Option<u64>,
     pub audio_only_use_low_qn_for_playurl: Option<bool>,
-    // UP主投稿源扫描策略
+    // B站合集/收藏夹/投稿源扫描策略
     pub submission_scan_batch_size: Option<usize>,
     pub submission_adaptive_scan: Option<bool>,
     pub submission_adaptive_max_hours: Option<u64>,
     // 多P视频目录结构配置
     pub multi_page_use_season_structure: Option<bool>,
+    // 结构变化（如单P变多P）后自动把已下载分页迁入 Season 结构
+    pub auto_reorganize_pages: Option<bool>,
+    // 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
+    pub filename_strict_cleaning: Option<bool>,
+    /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
+    pub paused_scan_platforms: Option<Vec<String>>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板
+    pub quick_subscribe_paths: Option<std::collections::BTreeMap<String, String>>,
+    /// 下载暂存目录（留空字符串表示与目标目录相同）
+    pub download_staging_dir: Option<String>,
     // 合集目录结构配置
     pub collection_use_season_structure: Option<bool>,
     // 番剧目录结构配置
@@ -157,9 +171,13 @@ pub struct UpdateConfigTask {
     pub collection_quick_subscribe_path: Option<String>,
     pub submission_quick_subscribe_path: Option<String>,
     pub bangumi_quick_subscribe_path: Option<String>,
+    pub pugv_quick_subscribe_path: Option<String>,
+    pub manga_quick_subscribe_path: Option<String>,
     // ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
     pub ffmpeg_path: Option<String>,
     pub split_chapters_after_download: Option<bool>,
+    pub proxy: Option<String>,
+    pub youtube_proxy: Option<String>,
     pub ai_rename_rename_parent_dir: Option<bool>,
     pub task_id: String, // 唯一任务ID，用于追踪
 }
@@ -2357,6 +2375,7 @@ impl ConfigTaskQueue {
                 parallel_download_enabled: task.parallel_download_enabled,
                 parallel_download_threads: task.parallel_download_threads,
                 parallel_download_use_aria2: task.parallel_download_use_aria2,
+                parallel_download_googlevideo_max_connections: task.parallel_download_googlevideo_max_connections,
                 // 视频质量设置
                 video_max_quality: task.video_max_quality.clone(),
                 video_min_quality: task.video_min_quality.clone(),
@@ -2367,6 +2386,7 @@ impl ConfigTaskQueue {
                 no_dolby_audio: task.no_dolby_audio,
                 no_hdr: task.no_hdr,
                 no_hires: task.no_hires,
+                prefer_douyin_original: task.prefer_douyin_original,
                 // 弹幕设置
                 danmaku_duration: task.danmaku_duration,
                 danmaku_font: task.danmaku_font.clone(),
@@ -2433,6 +2453,13 @@ impl ConfigTaskQueue {
                 aria2_health_check_interval: None,
                 // 多P视频目录结构配置
                 multi_page_use_season_structure: task.multi_page_use_season_structure,
+                // 结构变化（如单P变多P）后自动整理已下载分页
+                auto_reorganize_pages: task.auto_reorganize_pages,
+                // 文件名严格清洗
+                filename_strict_cleaning: task.filename_strict_cleaning,
+                paused_scan_platforms: task.paused_scan_platforms.clone(),
+                quick_subscribe_paths: task.quick_subscribe_paths.clone(),
+                download_staging_dir: task.download_staging_dir.clone(),
                 // 合集目录结构配置
                 collection_use_season_structure: task.collection_use_season_structure,
                 // 番剧目录结构配置
@@ -2443,9 +2470,13 @@ impl ConfigTaskQueue {
                 collection_quick_subscribe_path: task.collection_quick_subscribe_path.clone(),
                 submission_quick_subscribe_path: task.submission_quick_subscribe_path.clone(),
                 bangumi_quick_subscribe_path: task.bangumi_quick_subscribe_path.clone(),
+                pugv_quick_subscribe_path: task.pugv_quick_subscribe_path.clone(),
+                manga_quick_subscribe_path: task.manga_quick_subscribe_path.clone(),
                 // ffmpeg 路径
                 ffmpeg_path: task.ffmpeg_path.clone(),
                 split_chapters_after_download: task.split_chapters_after_download,
+                proxy: task.proxy.clone(),
+                youtube_proxy: task.youtube_proxy.clone(),
                 // 风控验证配置，任务队列中不使用
                 risk_control_enabled: None,
                 risk_control_mode: None,
@@ -2560,6 +2591,9 @@ pub struct TaskController {
     pub is_paused: AtomicBool,
     /// 是否正在扫描（用于检测扫描状态）
     pub is_scanning: AtomicBool,
+    /// 整轮扫描活动状态：从一轮扫描开始到扫描后处理结束都为 true，覆盖外源扫描与 B 站扫描之间的空窗，
+    /// 避免扫描期间用户的删除请求被当成空闲请求直删后又被源扫描 upsert 复活。
+    pub round_active: AtomicBool,
     /// 是否刚刚恢复（用于立即开始新扫描）
     pub just_resumed: AtomicBool,
     /// 全局取消令牌，用于取消所有下载任务
@@ -2575,6 +2609,7 @@ impl TaskController {
         Self {
             is_paused: AtomicBool::new(false),
             is_scanning: AtomicBool::new(false),
+            round_active: AtomicBool::new(false),
             just_resumed: AtomicBool::new(false),
             cancellation_token: Arc::new(Mutex::new(CancellationToken::new())),
             downloader: Arc::new(Mutex::new(None)),
@@ -2679,6 +2714,22 @@ impl TaskController {
         self.is_scanning.load(Ordering::SeqCst)
     }
 
+    /// 设置整轮扫描活动状态
+    pub fn set_round_active(&self, round_active: bool) {
+        self.round_active.store(round_active, Ordering::SeqCst);
+    }
+
+    /// 检查整轮扫描是否仍在进行（含外源/B站切换空窗与扫描后处理）
+    pub fn is_round_active(&self) -> bool {
+        self.round_active.load(Ordering::SeqCst)
+    }
+
+    /// 开始一轮扫描活动；返回的 guard 释放时自动结束，保证提前 continue/break 时不会遗留状态。
+    pub fn round_active_guard(&self) -> RoundActiveGuard<'_> {
+        self.set_round_active(true);
+        RoundActiveGuard { controller: self }
+    }
+
     /// 等待直到任务恢复（非阻塞检查）
     pub async fn wait_if_paused(&self) {
         while self.is_paused() {
@@ -2702,6 +2753,17 @@ impl TaskController {
 impl Default for TaskController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 整轮扫描活动保护：Drop 时清除 `round_active`，避免异常路径遗留「始终在扫描中」。
+pub struct RoundActiveGuard<'a> {
+    controller: &'a TaskController,
+}
+
+impl Drop for RoundActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.controller.set_round_active(false);
     }
 }
 
@@ -2729,6 +2791,10 @@ pub static VIDEO_DELETE_TASK_QUEUE: once_cell::sync::Lazy<Arc<VideoDeleteTaskQue
 pub static REFRESH_DANMAKU_TASK_QUEUE: once_cell::sync::Lazy<Arc<RefreshDanmakuTaskQueue>> =
     once_cell::sync::Lazy::new(|| Arc::new(RefreshDanmakuTaskQueue::new()));
 
+/// 全局 AI 批量重命名任务队列实例
+pub static AI_RENAME_HISTORY_TASK_QUEUE: once_cell::sync::Lazy<Arc<AiRenameHistoryTaskQueue>> =
+    once_cell::sync::Lazy::new(|| Arc::new(AiRenameHistoryTaskQueue::new()));
+
 /// 暂停定时扫描任务的便捷函数
 pub async fn pause_scanning() {
     TASK_CONTROLLER.pause().await;
@@ -2744,70 +2810,9 @@ pub fn is_scanning() -> bool {
     TASK_CONTROLLER.is_scanning()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn trigger_scan_now_wakes_waiting_loop_immediately() {
-        let controller = Arc::new(TaskController::new());
-        let wait_controller = controller.clone();
-
-        let waiter = tokio::spawn(async move {
-            wait_controller
-                .wait_for_scan_signal_or_timeout(Duration::from_secs(5))
-                .await
-        });
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        controller.trigger_scan_now();
-
-        let woke_by_signal = waiter.await.expect("等待任务应正常返回");
-
-        assert!(woke_by_signal, "立即刷新应唤醒等待中的扫描循环");
-        assert!(controller.take_just_resumed(), "立即刷新后应保留待消费的刷新标记");
-    }
-
-    #[test]
-    fn trigger_scan_now_preserves_resume_flag_before_wait_loop() {
-        let controller = TaskController::new();
-        controller.trigger_scan_now();
-
-        assert!(controller.take_just_resumed(), "立即刷新后应保留待消费的刷新标记");
-    }
-
-    #[tokio::test]
-    async fn delete_source_processing_guard_resets_state_on_drop() {
-        let queue = DeleteTaskQueue::new();
-        queue
-            .set_current_task(Some(DeleteVideoSourceTask {
-                source_type: "submission".to_string(),
-                source_id: 1,
-                delete_local_files: true,
-                task_id: "test".to_string(),
-            }))
-            .await;
-
-        {
-            let _guard = queue.processing_guard();
-            assert!(queue.is_processing(), "保护存在时应显示处理中");
-        }
-
-        assert!(!queue.is_processing(), "保护释放后应清除处理中状态");
-        assert!(queue.current_task.lock().await.is_none(), "保护释放后应清除当前任务");
-    }
-
-    #[test]
-    fn video_delete_processing_guard_resets_state_on_drop() {
-        let queue = VideoDeleteTaskQueue::new();
-
-        {
-            let _guard = queue.processing_guard();
-            assert!(queue.is_processing(), "保护存在时应显示处理中");
-        }
-
-        assert!(!queue.is_processing(), "保护释放后应清除处理中状态");
-    }
+/// 检查整轮扫描是否仍处于活动状态（含外源/B站切换空窗与扫描后处理）的便捷函数
+pub fn is_round_active() -> bool {
+    TASK_CONTROLLER.is_round_active()
 }
 
 /// 添加删除任务到队列的便捷函数
@@ -2889,6 +2894,24 @@ pub async fn process_refresh_danmaku_tasks(db: Arc<DatabaseConnection>) -> Resul
     REFRESH_DANMAKU_TASK_QUEUE.process_all_tasks(db).await
 }
 
+/// 添加 AI 批量重命名任务到队列的便捷函数
+pub async fn enqueue_ai_rename_history_task(
+    task: AiRenameHistoryTask,
+    connection: &DatabaseConnection,
+) -> Result<bool> {
+    timeout(
+        TASK_ENQUEUE_TIMEOUT,
+        AI_RENAME_HISTORY_TASK_QUEUE.enqueue_task(task, connection),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("AI 批量重命名任务加入队列超时，请稍后重试"))?
+}
+
+/// 处理所有 AI 批量重命名任务的便捷函数
+pub async fn process_ai_rename_history_tasks(db: Arc<DatabaseConnection>) -> Result<u32, anyhow::Error> {
+    AI_RENAME_HISTORY_TASK_QUEUE.process_all_tasks(db).await
+}
+
 /// 取消指定任务（仅支持待处理且仍在内存等待队列中的任务）
 pub async fn cancel_pending_task(task_id: &str, connection: &DatabaseConnection) -> Result<bool, anyhow::Error> {
     if DELETE_TASK_QUEUE.cancel_task(task_id, connection).await? {
@@ -2908,6 +2931,10 @@ pub async fn cancel_pending_task(task_id: &str, connection: &DatabaseConnection)
     }
 
     if REFRESH_DANMAKU_TASK_QUEUE.cancel_task(task_id, connection).await? {
+        return Ok(true);
+    }
+
+    if AI_RENAME_HISTORY_TASK_QUEUE.cancel_task(task_id, connection).await? {
         return Ok(true);
     }
 
@@ -2998,6 +3025,15 @@ pub async fn recover_pending_tasks(connection: &DatabaseConnection) -> Result<()
                     error!("反序列化弹幕刷新任务失败: {:#}", e);
                 }
             },
+            TaskType::AiRenameHistory => match serde_json::from_str::<AiRenameHistoryTask>(task_data) {
+                Ok(task) => {
+                    AI_RENAME_HISTORY_TASK_QUEUE.recover_task(task).await;
+                    recovered_count += 1;
+                }
+                Err(e) => {
+                    error!("反序列化 AI 批量重命名任务失败: {:#}", e);
+                }
+            },
         }
     }
 
@@ -3008,4 +3044,145 @@ pub async fn recover_pending_tasks(connection: &DatabaseConnection) -> Result<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn trigger_scan_now_wakes_waiting_loop_immediately() {
+        let controller = Arc::new(TaskController::new());
+        let wait_controller = controller.clone();
+
+        let waiter = tokio::spawn(async move {
+            wait_controller
+                .wait_for_scan_signal_or_timeout(Duration::from_secs(5))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        controller.trigger_scan_now();
+
+        let woke_by_signal = waiter.await.expect("等待任务应正常返回");
+
+        assert!(woke_by_signal, "立即刷新应唤醒等待中的扫描循环");
+        assert!(controller.take_just_resumed(), "立即刷新后应保留待消费的刷新标记");
+    }
+
+    #[test]
+    fn trigger_scan_now_preserves_resume_flag_before_wait_loop() {
+        let controller = TaskController::new();
+        controller.trigger_scan_now();
+
+        assert!(controller.take_just_resumed(), "立即刷新后应保留待消费的刷新标记");
+    }
+
+    #[test]
+    fn round_active_guard_sets_flag_until_dropped() {
+        let controller = TaskController::new();
+        assert!(!controller.is_round_active(), "新控制器不应处于扫描活动状态");
+        {
+            let _guard = controller.round_active_guard();
+            assert!(controller.is_round_active(), "guard 存在时整轮扫描应视为活动");
+            controller.set_scanning(false);
+            assert!(!controller.is_scanning(), "扫描标志可因外源结束而暂时为 false");
+            assert!(controller.is_round_active(), "空窗期整轮扫描活动标志必须保持 true");
+        }
+        assert!(!controller.is_round_active(), "guard 释放后应清除活动状态");
+    }
+
+    #[tokio::test]
+    async fn round_active_survives_scanning_gap_and_pause() {
+        let controller = TaskController::new();
+        let guard = controller.round_active_guard();
+
+        // 模拟外源扫描结束：set_scanning(false) 之后到 B 站扫描开始前的空窗
+        controller.set_scanning(true);
+        controller.set_scanning(false);
+        // 模拟暂停（pause 会把 is_scanning 置 false）
+        controller.pause().await;
+        assert!(!controller.is_scanning());
+        assert!(controller.is_round_active(), "空窗与暂停都不应提前结束整轮扫描活动");
+
+        drop(guard);
+        assert!(!controller.is_round_active(), "guard 释放后应结束整轮扫描活动");
+    }
+
+    #[tokio::test]
+    async fn delete_source_processing_guard_resets_state_on_drop() {
+        let queue = DeleteTaskQueue::new();
+        queue
+            .set_current_task(Some(DeleteVideoSourceTask {
+                source_type: "submission".to_string(),
+                source_id: 1,
+                delete_local_files: true,
+                task_id: "test".to_string(),
+            }))
+            .await;
+
+        {
+            let _guard = queue.processing_guard();
+            assert!(queue.is_processing(), "保护存在时应显示处理中");
+        }
+
+        assert!(!queue.is_processing(), "保护释放后应清除处理中状态");
+        assert!(queue.current_task.lock().await.is_none(), "保护释放后应清除当前任务");
+    }
+
+    #[test]
+    fn video_delete_processing_guard_resets_state_on_drop() {
+        let queue = VideoDeleteTaskQueue::new();
+
+        {
+            let _guard = queue.processing_guard();
+            assert!(queue.is_processing(), "保护存在时应显示处理中");
+        }
+
+        assert!(!queue.is_processing(), "保护释放后应清除处理中状态");
+    }
+
+    #[test]
+    fn update_config_task_keeps_auto_reorganize_pages_through_serde() {
+        // 任务队列会把 UpdateConfigTask 序列化进 task_queue.task_data，再读回转成配置请求；
+        // 这里锁住该字段在 JSON 往返中不丢，否则「保存成功但刷新后开关自己变回去」会复现。
+        let raw = r#"{"task_id":"t1","auto_reorganize_pages":false}"#;
+        let task: UpdateConfigTask = serde_json::from_str(raw).expect("更新配置任务应能反序列化");
+        assert_eq!(task.auto_reorganize_pages, Some(false));
+
+        let json = serde_json::to_string(&task).expect("更新配置任务应能序列化");
+        let restored: UpdateConfigTask = serde_json::from_str(&json).expect("序列化结果应能读回");
+        assert_eq!(restored.auto_reorganize_pages, Some(false));
+
+        let absent_json = r#"{"task_id":"t2"}"#;
+        let absent: UpdateConfigTask = serde_json::from_str(absent_json).expect("缺省字段应可反序列化");
+        assert_eq!(absent.auto_reorganize_pages, None);
+
+        let strict_raw = r#"{"task_id":"t3","filename_strict_cleaning":false}"#;
+        let strict_task: UpdateConfigTask = serde_json::from_str(strict_raw).expect("文件名严格清洗字段应能反序列化");
+        assert_eq!(strict_task.filename_strict_cleaning, Some(false));
+        let strict_roundtrip = serde_json::to_string(&strict_task).expect("应能序列化");
+        let strict_restored: UpdateConfigTask = serde_json::from_str(&strict_roundtrip).expect("序列化结果应能读回");
+        assert_eq!(strict_restored.filename_strict_cleaning, Some(false));
+
+        let quick_raw = r#"{"task_id":"t5","quick_subscribe_paths":{"youtube:channel":"YouTube/{{name}}"}}"#;
+        let quick_task: UpdateConfigTask = serde_json::from_str(quick_raw).expect("快捷订阅路径模板字段应能反序列化");
+        let quick_paths = quick_task.quick_subscribe_paths.clone().expect("字段应存在");
+        assert_eq!(
+            quick_paths.get("youtube:channel").map(String::as_str),
+            Some("YouTube/{{name}}")
+        );
+        let quick_roundtrip = serde_json::to_string(&quick_task).expect("应能序列化");
+        let quick_restored: UpdateConfigTask = serde_json::from_str(&quick_roundtrip).expect("序列化结果应能读回");
+        assert_eq!(quick_restored.quick_subscribe_paths, quick_task.quick_subscribe_paths);
+
+        let staging_raw = r#"{"task_id":"t4","download_staging_dir":"/mnt/staging"}"#;
+        let staging_task: UpdateConfigTask = serde_json::from_str(staging_raw).expect("应能反序列化暂存目录");
+        assert_eq!(staging_task.download_staging_dir.as_deref(), Some("/mnt/staging"));
+
+        let staging_roundtrip = serde_json::to_string(&staging_task).expect("应能序列化暂存目录");
+        let staging_restored: UpdateConfigTask =
+            serde_json::from_str(&staging_roundtrip).expect("应能反序列化往返结果");
+        assert_eq!(staging_restored.download_staging_dir.as_deref(), Some("/mnt/staging"));
+    }
 }

@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bili_sync_entity::*;
 use chrono::{Datelike, Utc};
 use futures::stream::FuturesUnordered;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt};
 use sea_orm::entity::prelude::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{DatabaseBackend, JoinType, QuerySelect, Statement};
@@ -296,22 +296,30 @@ async fn persist_submission_membership_state_to_video(
 }
 
 use crate::adapter::{video_source_from, Args, VideoSource, VideoSourceEnum};
+use crate::bilibili::subtitle::{keep_successful, subtitle_sidecar_path};
 use crate::bilibili::{
     BestStream, BiliClient, BiliError, Dimension, FilterOption, PageAnalyzer, PageInfo, Stream as VideoStream,
     SubtitleDownloadOptions, Video, VideoChapter, VideoInfo,
 };
 use crate::config::ARGS;
-use crate::error::{DownloadAbortError, DownloadAbortReason, ExecutionStatus, ProcessPageError};
+use crate::error::{
+    describe_subtask_status, DownloadAbortError, DownloadAbortReason, ExecutionStatus, ProcessPageError,
+};
 use crate::unified_downloader::UnifiedDownloader;
 use crate::utils::format_arg::{collection_unified_page_format_args, page_format_args, video_format_args};
 use crate::utils::model::{
-    create_pages, create_videos, filter_unfilled_videos, filter_unhandled_video_pages,
-    get_failed_videos_in_current_cycle, update_pages_model, update_videos_model,
+    check_favorite_multipage_videos_for_new_parts, check_favorite_videos_for_new_parts,
+    check_submission_videos_for_new_parts, collect_favorite_page_counts, create_pages, create_videos,
+    filter_unfilled_videos, filter_unhandled_video_pages, get_failed_videos_in_current_cycle, update_pages_model,
+    update_videos_model,
 };
 use crate::utils::nfo::NFO;
 use crate::utils::notification::NewVideoInfo;
 use crate::utils::scan_collector::create_new_video_info;
-use crate::utils::status::{PageStatus, VideoStatus, STATUS_OK, VIDEO_STATUS_NFO_INDEX, VIDEO_STATUS_UPPER_FACE_INDEX};
+use crate::utils::status::{
+    PageStatus, VideoStatus, PAGE_STATUS_SUBTITLE_INDEX, STATUS_COMPLETED, STATUS_OK, VIDEO_STATUS_NFO_INDEX,
+    VIDEO_STATUS_UPPER_FACE_INDEX,
+};
 
 const DB_LOCK_RETRY_DELAYS_MS: [u64; 3] = [200, 500, 1000];
 const DOWNLOAD_RISK_CONTROL_RESUME_KEY: &str = "download_risk_control_resume_sources";
@@ -346,17 +354,17 @@ struct LargeSourceDownloadPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LargeSourceDownloadTrigger {
-    SourceVideoCount,
-    SourcePageCount,
-    PendingPageCount,
+    SourceVideo,
+    SourcePage,
+    PendingPage,
 }
 
 impl LargeSourceDownloadTrigger {
     fn label(self) -> &'static str {
         match self {
-            Self::SourceVideoCount => "源内视频数超过阈值",
-            Self::SourcePageCount => "源内分P数超过阈值",
-            Self::PendingPageCount => "本轮待处理分P数超过阈值",
+            Self::SourceVideo => "源内视频数超过阈值",
+            Self::SourcePage => "源内分P数超过阈值",
+            Self::PendingPage => "本轮待处理分P数超过阈值",
         }
     }
 }
@@ -373,13 +381,13 @@ impl LargeSourceDownloadPolicy {
         let mut trigger_reasons = Vec::new();
         if config.enable_large_source_download_limit {
             if source_video_count > config.large_source_download_threshold {
-                trigger_reasons.push(LargeSourceDownloadTrigger::SourceVideoCount);
+                trigger_reasons.push(LargeSourceDownloadTrigger::SourceVideo);
             }
             if config.large_source_download_page_threshold > 0 {
                 if source_page_count > config.large_source_download_page_threshold {
-                    trigger_reasons.push(LargeSourceDownloadTrigger::SourcePageCount);
+                    trigger_reasons.push(LargeSourceDownloadTrigger::SourcePage);
                 } else if pending_page_count > config.large_source_download_page_threshold {
-                    trigger_reasons.push(LargeSourceDownloadTrigger::PendingPageCount);
+                    trigger_reasons.push(LargeSourceDownloadTrigger::PendingPage);
                 }
             }
         }
@@ -525,6 +533,8 @@ fn download_risk_control_resume_source_key(video_source: &VideoSourceEnum) -> St
         VideoSourceEnum::Submission(source) => format!("submission:{}", source.id),
         VideoSourceEnum::WatchLater(source) => format!("watch_later:{}", source.id),
         VideoSourceEnum::BangumiSource(source) => format!("bangumi:{}", source.id),
+        VideoSourceEnum::PugvSource(source) => format!("pugv:{}", source.id),
+        VideoSourceEnum::MangaSource(source) => format!("manga:{}", source.id),
     }
 }
 
@@ -1241,6 +1251,11 @@ pub async fn process_video_source(
             }
         };
 
+    // 清理旧版本"未达最低下载标准"视频遗留的附属文件（封面/NFO/弹幕/字幕）
+    if let Err(err) = cleanup_completed_skipped_video_sidecars(&video_source, connection).await {
+        debug!("清理已完成跳过视频的历史附属文件失败: {:#}", err);
+    }
+
     let resume_download_without_refresh =
         !ARGS.scan_only && should_skip_refresh_for_download_risk_control_resume(&video_source, connection).await?;
 
@@ -1395,6 +1410,343 @@ pub async fn process_video_source(
 }
 
 /// 更新番剧缓存
+/// 收集「同一个视频命中已有行、但本次取回的作者名变了」的 UP 主改名对。
+///
+/// 只比较非空的作者名；同一次扫描里多个视频命中同一对改名时自动去重。
+pub(crate) fn note_renamed_upper(renames: &mut HashSet<(String, String)>, old_upper: &str, new_upper: &str) {
+    let old_upper = old_upper.trim();
+    let new_upper = new_upper.trim();
+    if old_upper.is_empty() || new_upper.is_empty() || old_upper == new_upper {
+        return;
+    }
+    renames.insert((old_upper.to_string(), new_upper.to_string()));
+}
+
+/// B 站视频里用于占位的「作者名」，这些值不是真正的 UP 主，不能当作改名处理。
+pub(crate) fn is_placeholder_upper_name(upper_name: &str) -> bool {
+    matches!(upper_name.trim(), "" | "未知" | "番剧" | "课程" | "漫画" | "UP主")
+}
+
+/// 判断一次 UP 主改名是否值得做目录/数据库迁移。
+pub(crate) fn should_migrate_bilibili_upper_rename(old_upper: &str, new_upper: &str) -> bool {
+    let old_upper = old_upper.trim();
+    let new_upper = new_upper.trim();
+    old_upper != new_upper && !is_placeholder_upper_name(old_upper) && !is_placeholder_upper_name(new_upper)
+}
+
+/// 投稿/动态源改名规划：返回（旧 UP 名, 旧源目录）。
+///
+/// 投稿/动态源的 `VideoInfo` 不携带作者字段，历史视频行的 `upper_name` 也可能是占位「未知」，
+/// 因此只能靠「数据库里上一版 submission 行的 upper_name/path」与接口返回的新名字对比来发现改名。
+pub(crate) fn plan_submission_upper_rename(
+    previous: Option<(&str, &str)>,
+    new_upper: &str,
+) -> Option<(String, PathBuf)> {
+    let (old_upper, old_path) = previous?;
+    let old_upper = old_upper.trim();
+    let old_path = old_path.trim();
+    if old_path.is_empty() {
+        return None;
+    }
+    if !should_migrate_bilibili_upper_rename(old_upper, new_upper) {
+        return None;
+    }
+    Some((old_upper.to_string(), PathBuf::from(old_path)))
+}
+
+/// 规划「旧 UP 名目录 → 新 UP 名目录」的合并路径。
+///
+/// 目录名沿用下载时同一套 `filenamify` 规则，避免全角括号等字符导致
+/// 旧目录名匹配不上；两者清洗后相同、任一为空或两者都不存在时返回 None。
+pub(crate) fn plan_upper_rename(source_root: &Path, old_upper: &str, new_upper: &str) -> Option<(PathBuf, PathBuf)> {
+    let old_upper = old_upper.trim();
+    let new_upper = new_upper.trim();
+    if old_upper.is_empty() || new_upper.is_empty() {
+        return None;
+    }
+    let old_dir_name = crate::utils::filenamify::filenamify(old_upper);
+    let new_dir_name = crate::utils::filenamify::filenamify(new_upper);
+    if old_dir_name.is_empty() || new_dir_name.is_empty() || old_dir_name == new_dir_name {
+        return None;
+    }
+    Some((source_root.join(old_dir_name), source_root.join(new_dir_name)))
+}
+
+/// 把数据库里记录了旧 UP 目录的路径前缀替换成新目录前缀。
+pub(crate) fn replace_upper_path_prefix(path: &str, old_dir: &Path, new_dir: &Path) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let relative = Path::new(trimmed).strip_prefix(old_dir).ok()?;
+    Some(new_dir.join(relative).to_string_lossy().to_string())
+}
+
+fn is_cross_device_file_error(error: &std::io::Error) -> bool {
+    // Linux EXDEV = 18；Windows ERROR_NOT_SAME_DEVICE = 17。
+    matches!(error.raw_os_error(), Some(18) | Some(17))
+}
+
+fn count_files_recursively(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                count_files_recursively(&path)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn merge_directory_contents_blocking(src: &Path, dst: &Path) -> Result<(usize, usize)> {
+    let mut moved_files = 0usize;
+    let mut conflicts = 0usize;
+    if !src.is_dir() {
+        return Ok((moved_files, conflicts));
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let entry_path = entry.path();
+        let target_path = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if target_path.exists() {
+            if file_type.is_dir() {
+                let (nested_moved, nested_conflicts) = merge_directory_contents_blocking(&entry_path, &target_path)?;
+                moved_files += nested_moved;
+                conflicts += nested_conflicts;
+            } else {
+                conflicts += 1;
+                warn!(
+                    "合并 UP 主目录时遇到同名文件，保留目标文件并把旧文件留在原处: target='{}', source='{}'",
+                    target_path.display(),
+                    entry_path.display()
+                );
+            }
+            continue;
+        }
+        let moving_files = if file_type.is_dir() {
+            count_files_recursively(&entry_path)
+        } else {
+            1
+        };
+        match std::fs::rename(&entry_path, &target_path) {
+            Ok(()) => {
+                moved_files += moving_files;
+            }
+            Err(error) if is_cross_device_file_error(&error) && file_type.is_dir() => {
+                let (nested_moved, nested_conflicts) = merge_directory_contents_blocking(&entry_path, &target_path)?;
+                moved_files += nested_moved;
+                conflicts += nested_conflicts;
+            }
+            Err(error) if is_cross_device_file_error(&error) => {
+                std::fs::copy(&entry_path, &target_path)?;
+                let _ = std::fs::remove_file(&entry_path);
+                moved_files += 1;
+            }
+            Err(error) => {
+                warn!(
+                    "合并 UP 主目录时移动文件失败，保留旧文件: source='{}', target='{}', error={}",
+                    entry_path.display(),
+                    target_path.display(),
+                    error
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(src);
+    Ok((moved_files, conflicts))
+}
+
+/// 把旧 UP 目录里的内容合并进新目录：目标不存在直接 rename，同名文件保留目标、
+/// 旧文件留在原处（绝不覆盖），最后自底向上清理空目录。
+pub(crate) async fn merge_directory_contents(src: &Path, dst: &Path) -> Result<(usize, usize)> {
+    let src = src.to_path_buf();
+    let dst = dst.to_path_buf();
+    tokio::task::spawn_blocking(move || merge_directory_contents_blocking(&src, &dst)).await?
+}
+
+/// 外源平台（YouTube / 抖音 / TikTok）UP 主改名迁移：合并旧目录并修正
+/// `you_tube_video.uploader` 与 `output_path` 前缀。
+pub(crate) async fn migrate_external_upper_rename(
+    db: &DatabaseConnection,
+    source_root: &Path,
+    source_id: i32,
+    old_upper: &str,
+    new_upper: &str,
+) -> Result<(usize, usize)> {
+    let Some((old_dir, new_dir)) = plan_upper_rename(source_root, old_upper, new_upper) else {
+        return Ok((0, 0));
+    };
+    let rows = youtube_video::Entity::find()
+        .filter(youtube_video::Column::SourceId.eq(source_id))
+        .filter(youtube_video::Column::Uploader.eq(old_upper))
+        .all(db)
+        .await?;
+    if old_dir.is_dir() {
+        info!("检测到 UP 主改名：「{}」→「{}」，开始迁移", old_upper, new_upper);
+    } else if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut moved_files = 0usize;
+    if old_dir.is_dir() {
+        let (moved, conflicts) = merge_directory_contents(&old_dir, &new_dir).await?;
+        moved_files = moved;
+        if conflicts > 0 {
+            warn!(
+                "合并 UP 主目录时存在同名文件冲突，已保留目标文件: old='{}', new='{}', conflicts={}",
+                old_dir.display(),
+                new_dir.display(),
+                conflicts
+            );
+        }
+    }
+    let migrated_videos = rows.len();
+    for row in rows {
+        let mut active: youtube_video::ActiveModel = row.clone().into();
+        if let Some(output_path) = row.output_path.as_deref() {
+            if let Some(updated) = replace_upper_path_prefix(output_path, &old_dir, &new_dir) {
+                active.output_path = Set(Some(updated));
+            }
+        }
+        active.uploader = Set(new_upper.to_string());
+        active.updated_at = Set(now_standard_string());
+        active.update(db).await?;
+    }
+    notify_videos_changed();
+    info!(
+        "已迁移 {} 个视频、{} 个文件（UP 主「{}」→「{}」）",
+        migrated_videos, moved_files, old_upper, new_upper
+    );
+    Ok((migrated_videos, moved_files))
+}
+
+/// B 站 UP 主改名迁移：合并旧目录并修正 `video.upper_name` / `video.path`
+/// 以及该视频下 `page.path` 的路径前缀。
+pub(crate) async fn migrate_bilibili_upper_rename(
+    db: &DatabaseConnection,
+    video_source: &VideoSourceEnum,
+    old_upper: &str,
+    new_upper: &str,
+) -> Result<(usize, usize)> {
+    let videos = video::Entity::find()
+        .filter(video_source.filter_expr())
+        .filter(video::Column::UpperName.eq(old_upper.trim()))
+        .all(db)
+        .await?;
+    apply_bilibili_upper_rename(db, videos, video_source.path(), old_upper, new_upper).await
+}
+
+/// 按源路径迁移 B 站 UP 主目录与数据库路径（投稿/动态源改名时使用。
+///
+/// 目前投稿/动态源改按 submission id 迁移，因为这类视频行的 `upper_name` 可能仍是占位「未知」；
+/// 这个入口保留给「只有源目录、拿不到源 id」的调用方与后续手动修复使用。
+#[allow(dead_code, reason = "保留按源路径迁移的通用入口，供拿不到源 id 的调用方复用")]
+pub(crate) async fn migrate_bilibili_upper_rename_for_path(
+    db: &DatabaseConnection,
+    source_path: &Path,
+    old_upper: &str,
+    new_upper: &str,
+) -> Result<(usize, usize)> {
+    let source_prefix = source_path.to_string_lossy();
+    let videos: Vec<video::Model> = video::Entity::find()
+        .filter(video::Column::UpperName.eq(old_upper.trim()))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(|video_model| {
+            let path = video_model.path.trim();
+            path.is_empty() || path.starts_with(source_prefix.as_ref())
+        })
+        .collect();
+    apply_bilibili_upper_rename(db, videos, source_path, old_upper, new_upper).await
+}
+
+/// 按投稿源 id 迁移（投稿/动态源的视频行 `upper_name` 可能是占位「未知」，只能按源筛选）。
+pub(crate) async fn migrate_bilibili_upper_rename_for_submission(
+    db: &DatabaseConnection,
+    submission_id: i32,
+    source_path: &Path,
+    old_upper: &str,
+    new_upper: &str,
+) -> Result<(usize, usize)> {
+    let videos = video::Entity::find()
+        .filter(video::Column::SubmissionId.eq(submission_id))
+        .all(db)
+        .await?;
+    apply_bilibili_upper_rename(db, videos, source_path, old_upper, new_upper).await
+}
+
+/// 执行一次 UP 主改名迁移：合并磁盘目录 + 更新视频/分页路径。
+async fn apply_bilibili_upper_rename(
+    db: &DatabaseConnection,
+    videos: Vec<video::Model>,
+    source_root: &Path,
+    old_upper: &str,
+    new_upper: &str,
+) -> Result<(usize, usize)> {
+    let Some((old_dir, new_dir)) = plan_upper_rename(source_root, old_upper, new_upper) else {
+        return Ok((0, 0));
+    };
+    if old_dir.is_dir() {
+        info!("检测到 UP 主改名：「{}」→「{}」，开始迁移", old_upper, new_upper);
+    } else if videos.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut moved_files = 0usize;
+    if old_dir.is_dir() {
+        let (moved, conflicts) = merge_directory_contents(&old_dir, &new_dir).await?;
+        moved_files = moved;
+        if conflicts > 0 {
+            warn!(
+                "合并 UP 主目录时存在同名文件冲突，已保留目标文件: old='{}', new='{}', conflicts={}",
+                old_dir.display(),
+                new_dir.display(),
+                conflicts
+            );
+        }
+    }
+    let migrated_videos = videos.len();
+    for video_model in videos {
+        let updated_path = replace_upper_path_prefix(&video_model.path, &old_dir, &new_dir);
+        let mut active: video::ActiveModel = video_model.clone().into();
+        active.upper_name = Set(new_upper.to_string());
+        if let Some(updated) = updated_path.clone() {
+            active.path = Set(updated);
+        }
+        active.update(db).await?;
+        if updated_path.is_some() {
+            let pages = page::Entity::find()
+                .filter(page::Column::VideoId.eq(video_model.id))
+                .all(db)
+                .await?;
+            for page_model in pages {
+                let Some(page_path) = page_model.path.as_deref() else {
+                    continue;
+                };
+                let Some(updated_page_path) = replace_upper_path_prefix(page_path, &old_dir, &new_dir) else {
+                    continue;
+                };
+                let mut page_active: page::ActiveModel = page_model.into();
+                page_active.path = Set(Some(updated_page_path));
+                page_active.update(db).await?;
+            }
+        }
+    }
+    notify_videos_changed();
+    info!(
+        "已迁移 {} 个视频、{} 个文件（UP 主「{}」→「{}」）",
+        migrated_videos, moved_files, old_upper, new_upper
+    );
+    Ok((migrated_videos, moved_files))
+}
+
 async fn update_bangumi_cache(
     source_id: i32,
     connection: &DatabaseConnection,
@@ -1602,6 +1954,34 @@ pub async fn refresh_video_source<'a>(
                         Some(ep_id.clone()),
                     )
                 }
+                VideoInfo::Pugv {
+                    title,
+                    bvid,
+                    episode_number,
+                    ep_id,
+                    lecturer,
+                    ..
+                } => (
+                    title.clone(),
+                    bvid.clone(),
+                    lecturer.clone().unwrap_or_else(|| "课程".to_string()),
+                    *episode_number,
+                    Some(ep_id.clone()),
+                ),
+                VideoInfo::Manga {
+                    title,
+                    bvid,
+                    episode_number,
+                    ep_id,
+                    author,
+                    ..
+                } => (
+                    title.clone(),
+                    bvid.clone(),
+                    author.clone().unwrap_or_else(|| "漫画".to_string()),
+                    *episode_number,
+                    Some(ep_id.clone()),
+                ),
             };
             temp_video_infos.push((title, bvid, upper_name, episode_num, ep_id));
         }
@@ -1617,10 +1997,57 @@ pub async fn refresh_video_source<'a>(
                 VideoInfo::Submission { bvid, .. } => bvid.clone(),
                 VideoInfo::Dynamic { bvid, .. } => bvid.clone(),
                 VideoInfo::Bangumi { bvid, .. } => bvid.clone(),
+                VideoInfo::Pugv { bvid, .. } => bvid.clone(),
+                VideoInfo::Manga { bvid, .. } => bvid.clone(),
             })
             .collect();
 
+        // 收藏夹源：先收集 B站 当前分P数（仅当这批数据包含收藏夹条目时非空）
+        let favorite_page_map = collect_favorite_page_counts(&videos_info);
+
+        // UP 主改名自愈：本次扫描取回的作者名与库里已有行的 upper_name 不一致时，
+        // 收集 (旧, 新) 对，入库后统一合并旧目录并修正数据库路径。
+        let mut upper_renames: HashSet<(String, String)> = HashSet::new();
+        if !temp_video_infos.is_empty() {
+            let scanned_bvids: Vec<String> = temp_video_infos.iter().map(|(_, bvid, _, _, _)| bvid.clone()).collect();
+            let existing_videos = video::Entity::find()
+                .filter(video_source.filter_expr())
+                .filter(video::Column::Bvid.is_in(scanned_bvids))
+                .all(connection)
+                .await?;
+            let existing_upper_names: HashMap<String, String> = existing_videos
+                .into_iter()
+                .map(|existing| (existing.bvid, existing.upper_name))
+                .collect();
+            for (_title, bvid, upper_name, _, _) in &temp_video_infos {
+                let Some(old_upper) = existing_upper_names.get(bvid) else {
+                    continue;
+                };
+                let old_upper = old_upper.trim();
+                let new_upper = upper_name.trim();
+                if !should_migrate_bilibili_upper_rename(old_upper, new_upper) {
+                    continue;
+                }
+                note_renamed_upper(&mut upper_renames, old_upper, new_upper);
+            }
+        }
+
         create_videos(videos_info, video_source, connection).await?;
+
+        for (old_upper, new_upper) in upper_renames {
+            if let Err(error) = migrate_bilibili_upper_rename(connection, video_source, &old_upper, &new_upper).await {
+                warn!(
+                    "UP 主改名迁移失败: old='{}', new='{}', error={:#}",
+                    old_upper, new_upper, error
+                );
+            }
+        }
+
+        // 收藏夹源：对比 B站 当前分P数与本地记录，检测已收藏多P视频是否新增分P；
+        // 若检测到新增，重置 single_page/download_status 以重新拉取详情并下载新分P。
+        if !favorite_page_map.is_empty() {
+            check_favorite_videos_for_new_parts(favorite_page_map, video_source, connection).await?;
+        }
 
         // 获取插入后的视频数量，计算实际新增数量
         let after_count = get_video_count_for_source(video_source, connection).await?;
@@ -1645,19 +2072,20 @@ pub async fn refresh_video_source<'a>(
             // 为每个新插入的视频创建通知信息
             for new_video in newly_inserted {
                 // 查找对应的视频信息，对番剧使用ep_id进行精确匹配
-                let video_info_idx = if new_video.source_type == Some(1) && new_video.ep_id.is_some() {
-                    // 番剧：使用ep_id匹配
-                    temp_video_infos.iter().position(
-                        |(_, _, _, _, ep_id): &(String, String, String, Option<i32>, Option<String>)| {
-                            ep_id.as_ref() == new_video.ep_id.as_ref()
-                        },
-                    )
-                } else {
-                    // 其他类型：使用bvid匹配
-                    temp_video_infos
-                        .iter()
-                        .position(|(_, bvid, _, _, _)| bvid == &new_video.bvid)
-                };
+                let video_info_idx =
+                    if bili_sync_entity::is_episode_source_type(new_video.source_type) && new_video.ep_id.is_some() {
+                        // 番剧：使用ep_id匹配
+                        temp_video_infos.iter().position(
+                            |(_, _, _, _, ep_id): &(String, String, String, Option<i32>, Option<String>)| {
+                                ep_id.as_ref() == new_video.ep_id.as_ref()
+                            },
+                        )
+                    } else {
+                        // 其他类型：使用bvid匹配
+                        temp_video_infos
+                            .iter()
+                            .position(|(_, bvid, _, _, _)| bvid == &new_video.bvid)
+                    };
 
                 if let Some(idx) = video_info_idx {
                     let (title, _, _upper_name, bangumi_episode, _) = &temp_video_infos[idx];
@@ -1748,6 +2176,39 @@ pub async fn refresh_video_source<'a>(
             .update_latest_row_at(beijing_datetime_string)
             .save(connection)
             .await?;
+    }
+
+    // 收藏夹源：巡检已入库的多P视频是否新增了分P。
+    // 增量扫描只能发现「新收藏」的视频，而多P视频新增分P不会改变收藏时间，
+    // 因此这里每轮对存量内容做限量巡检，发现新增分P即重置并重新拉取详情下载。
+    if let VideoSourceEnum::Favorite(_) = video_source {
+        if !(token.is_cancelled() || crate::task::TASK_CONTROLLER.is_paused()) {
+            match check_favorite_multipage_videos_for_new_parts(bili_client, video_source, connection).await {
+                Ok(checked_count) => {
+                    if checked_count > 0 {
+                        debug!("收藏夹多P视频分P巡检：本轮重置 {} 个视频以拉取新分P", checked_count);
+                    }
+                }
+                Err(err) => warn!("收藏夹多P视频分P巡检失败（不影响本轮扫描）: {:#}", err),
+            }
+        }
+    }
+
+    // 投稿源：巡检已入库视频是否新增了分P。
+    // 投稿扫描的增量窗口按视频发布时间截断，而分P是发布后才补上的，
+    // 已入库视频新增分P不会进入增量窗口（全量扫描也会按 bvid 去重跳过），
+    // 因此这里每轮对存量内容做限量巡检，发现新增分P即重置并重新拉取详情下载。
+    if let VideoSourceEnum::Submission(_) = video_source {
+        if !(token.is_cancelled() || crate::task::TASK_CONTROLLER.is_paused()) {
+            match check_submission_videos_for_new_parts(bili_client, video_source, connection).await {
+                Ok(checked_count) => {
+                    if checked_count > 0 {
+                        debug!("投稿视频分P巡检：本轮重置 {} 个视频以拉取新分P", checked_count);
+                    }
+                }
+                Err(err) => warn!("投稿视频分P巡检失败（不影响本轮扫描）: {:#}", err),
+            }
+        }
     }
 
     // 番剧源：更新缓存
@@ -1905,9 +2366,23 @@ pub async fn fetch_video_details(
     let submission_collection_membership: Arc<Mutex<HashMap<String, (String, i32)>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    // 分离出番剧和普通视频
-    let (bangumi_videos, normal_videos): (Vec<_>, Vec<_>) =
-        videos_model.into_iter().partition(|v| v.source_type == Some(1));
+    // 分离出番剧 / 课程 / 普通视频
+    let (bangumi_videos, rest): (Vec<_>, Vec<_>) = videos_model.into_iter().partition(|v| v.source_type == Some(1));
+    let (pugv_videos, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|v| v.source_type == Some(2));
+    // 漫画章节
+    let (manga_videos, normal_videos): (Vec<_>, Vec<_>) = rest.into_iter().partition(|v| v.source_type == Some(3));
+
+    // 课程课时：cid 在入库时就已带上，这里只需补齐 page 记录
+    if !pugv_videos.is_empty() {
+        info!("开始处理 {} 个课程视频", pugv_videos.len());
+        fill_pugv_videos(bili_client, pugv_videos, connection, video_source).await?;
+    }
+
+    // 漫画章节：作品详情一次就能拿到「话 -> 页数」映射，按源请求一次即可
+    if !manga_videos.is_empty() {
+        info!("开始处理 {} 个漫画章节", manga_videos.len());
+        fill_manga_videos(manga_videos, connection, video_source).await?;
+    }
 
     // 优化后的番剧信息获取 - 使用数据库缓存和按季分组
     if !bangumi_videos.is_empty() {
@@ -2173,7 +2648,7 @@ pub async fn fetch_video_details(
                                     use crate::utils::notification::send_error_notification;
                                     if let Err(notify_err) = send_error_notification(
                                         "API请求失败",
-                                        &format!("获取视频详细信息失败"),
+                                        "获取视频详细信息失败",
                                         Some(&format!("视频: {}\nBVID: {}\n错误: {}", video_name, bvid, error_msg)),
                                     )
                                     .await
@@ -2193,7 +2668,14 @@ pub async fn fetch_video_details(
                                 ..
                             } = &mut view_info
                             else {
-                                unreachable!()
+                                // B站详情接口对部分特殊状态视频（如数据异常/下架中）返回的 data 缺少 pages，
+                                // 会被 serde untagged 解析为其他 VideoInfo 变体（如 Collection）。
+                                // 这里不再 panic，而是记录并跳过该视频，避免整个下载流程崩溃。
+                                warn!(
+                                    "视频「{}」({}) 详情接口返回了非预期信息结构（可能为数据异常/下架中视频），本轮跳过处理",
+                                    &video_model.name, &video_model.bvid
+                                );
+                                return Ok(());
                             };
 
                             // 充电视频不再自动删除。
@@ -2387,6 +2869,14 @@ pub async fn fetch_video_details(
                             video_source.set_relation_id(&mut video_active_model);
                             video_active_model.single_page = Set(Some(pages_len == 1));
                             video_active_model.tags = Set(Some(serde_json::to_value(tags)?));
+                            video_active_model.metadata_refresh_pending = Set(false);
+
+                            if video_model_mut.metadata_refresh_pending {
+                                info!(
+                                    "视频「{}」({}) 已完成详情刷新，将按最新联合投稿/UP 信息重新生成 NFO",
+                                    &video_model_mut.name, &video_model_mut.bvid
+                                );
+                            }
 
                             // 投稿合集/系列兜底：详情接口未返回season_id时，尝试用lists归属回填。
                             // 这样可避免“本应属于合集/系列的视频”落到单独视频目录。
@@ -2516,8 +3006,8 @@ pub async fn fetch_video_details(
             let mut missing_total = 0usize;
             let mut skipped_multipage = 0usize;
             for model in post_detail_models {
-                if model.source_type == Some(1) {
-                    continue; // 番剧不走投稿lists归属补抓
+                if bili_sync_entity::is_episode_source_type(model.source_type) {
+                    continue; // 番剧/课程不走投稿lists归属补抓
                 }
                 let season_missing = model
                     .season_id
@@ -2575,6 +3065,129 @@ pub async fn fetch_video_details(
     }
     video_source.log_fetch_video_end();
     Ok(())
+}
+
+/// 删除残留的空目录链（用于未达到最低下载标准的跳过视频）
+///
+/// 从 `start_dir`（视频文件夹）开始，若目录为空则删除，并逐级向上清理空的父目录
+/// （如 UP 目录），直到遇到非空目录或到达 `stop_at`（视频源根目录）为止。
+/// 视频源根目录本身不会被删除。返回删除的目录数量。
+async fn cleanup_empty_dir_chain(start_dir: &Path, stop_at: &Path, label: &str) -> Result<usize> {
+    let mut removed = 0usize;
+    let mut current = start_dir.to_path_buf();
+    loop {
+        // 越界保护：不删除视频源根目录本身，也不删除根目录之外的路径
+        if current == stop_at || !current.starts_with(stop_at) {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            break;
+        };
+        if entries.flatten().next().is_some() {
+            // 目录非空，停止向上清理
+            break;
+        }
+        match std::fs::remove_dir(&current) {
+            Ok(()) => {
+                info!("已删除空文件夹: {}（{}）", current.display(), label);
+                removed += 1;
+            }
+            Err(e) => {
+                debug!("删除空文件夹失败: {} - {}", current.display(), e);
+                break;
+            }
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+    Ok(removed)
+}
+
+/// 清理旧版本遗留的"已完成但未达最低下载标准"视频附属文件。
+/// 旧版本在视频因未达到最低分辨率被跳过时仍会生成封面/NFO/弹幕/字幕等文件，
+/// 新版不再生成；此处对已完成跳过的单P视频目录做一次性磁盘清理，避免历史残留。
+async fn cleanup_completed_skipped_video_sidecars(
+    video_source: &VideoSourceEnum,
+    connection: &DatabaseConnection,
+) -> Result<usize> {
+    let videos = video::Entity::find()
+        .filter(video::Column::Valid.eq(true))
+        .filter(video::Column::Deleted.eq(0))
+        .filter(video::Column::DownloadStatus.gte(STATUS_COMPLETED))
+        .filter(video::Column::SkipReason.is_not_null())
+        .filter(video::Column::SkipReason.ne(""))
+        .filter(video_source.filter_expr())
+        .all(connection)
+        .await?;
+
+    debug!(
+        "清理已完成跳过视频附属文件: 源「{}」查询到 {} 个候选视频",
+        video_source.source_name_display(),
+        videos.len()
+    );
+    let mut removed = 0usize;
+    for video_model in videos {
+        let dir = Path::new(&video_model.path);
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        // 仅清理"没有媒体文件"的目录（真正未下载媒体文件的跳过视频）；
+        // 若目录内存在媒体文件则视为正常下载，不清除任何附属文件。
+        let mut has_media = false;
+        let mut sidecar_candidates = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let lower = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(
+                ext,
+                "mp4" | "m4a" | "flv" | "mkv" | "mov" | "ts" | "webm" | "mp3" | "aac" | "wav" | "flac" | "m4s"
+            ) {
+                has_media = true;
+                break;
+            }
+            if lower.ends_with(".nfo")
+                || lower.ends_with(".ass")
+                || lower.ends_with(".srt")
+                || lower.contains("-thumb.")
+                || lower.contains("-fanart.")
+                || lower.contains("-poster.")
+            {
+                sidecar_candidates.push(path);
+            }
+        }
+        if has_media {
+            continue;
+        }
+        let sidecar_count = sidecar_candidates.len();
+        for path in &sidecar_candidates {
+            if remove_file_if_exists(path).await? {
+                removed += 1;
+            }
+        }
+        if sidecar_count > 0 {
+            info!(
+                "已清理已完成跳过视频「{}」的 {} 个历史附属文件（未达到最低下载标准不保留封面/NFO/弹幕/字幕）",
+                video_model.name, sidecar_count
+            );
+        }
+        // 删除残留的空视频文件夹及空父目录（如 UP 目录），直到视频源根目录为止。
+        // 仅删除空目录：目录内仍存在其他文件/子文件夹时自动停止，不会误删共享目录。
+        let removed_dirs = cleanup_empty_dir_chain(dir, video_source.path(), "未达最低下载标准视频残留").await?;
+        removed += removed_dirs;
+    }
+    Ok(removed)
 }
 
 /// 下载所有未处理成功的视频
@@ -2933,6 +3546,8 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
         VideoSourceEnum::Submission(_) => "投稿",
         VideoSourceEnum::WatchLater(_) => "稍后再看",
         VideoSourceEnum::BangumiSource(_) => "番剧",
+        VideoSourceEnum::PugvSource(_) => "课程",
+        VideoSourceEnum::MangaSource(_) => "漫画",
     };
 
     let mut renamed_count = 0;
@@ -2945,7 +3560,7 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
 
     for (video_model, pages) in &videos_with_pages {
         // 检查多P视频开关（使用视频源自己的配置）
-        let is_multi_page = video_model.single_page.unwrap_or(true) == false;
+        let is_multi_page = !video_model.single_page.unwrap_or(true);
         if is_multi_page && !video_source.ai_rename_enable_multi_page() {
             debug!(
                 "[{}] 跳过多P视频: {} (多P视频AI重命名已禁用)",
@@ -3013,6 +3628,25 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
 
             let is_audio = matches!(file_ext.as_str(), "m4a" | "mp3" | "flac" | "aac" | "ogg");
 
+            // 计算该视频的目录结构描述（帮助 AI 按结构生成与文件一一对应的文件名）
+            let structure = if is_bangumi {
+                if cfg.bangumi_use_season_structure {
+                    "番剧Season结构".to_string()
+                } else {
+                    "番剧季文件夹".to_string()
+                }
+            } else if is_collection {
+                match cfg.collection_folder_mode.as_ref() {
+                    "unified" => "合集统一模式（SxxExx）".to_string(),
+                    "up_seasonal" => "UP分季结构（SxxExx）".to_string(),
+                    _ => String::new(),
+                }
+            } else if is_multi_page && cfg.multi_page_use_season_structure {
+                "Season 结构".to_string()
+            } else {
+                String::new()
+            };
+
             // 构建 AI 重命名上下文
             let ctx = AiRenameContext {
                 title: video_model.name.clone(),
@@ -3035,6 +3669,9 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
                 is_audio,
                 sort_index: None,
                 bvid: video_model.bvid.clone(),
+                is_multi_page,
+                is_bangumi,
+                structure,
             };
 
             let file_info = FileToRename {
@@ -3064,6 +3701,24 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
         audio_files.len()
     );
 
+    // 收集多P视频独占文件夹（整个视频文件夹的 AI 重命名）。
+    // 仅在多P视频已启用 AI 重命名时收集，且要求「重命名上级目录」已开启。
+    let folder_renames: Vec<crate::utils::ai_rename::FolderToRename> = if video_source.ai_rename_enable_multi_page()
+        && cfg.ai_rename.rename_parent_dir
+        && video_source.ai_rename_rename_parent_dir()
+    {
+        ai_rename::collect_multi_page_folders(connection, &videos_with_pages, video_source.flat_folder(), true).await
+    } else {
+        Vec::new()
+    };
+    if !folder_renames.is_empty() {
+        info!(
+            "[{}] 收集到 {} 个多P视频文件夹待重命名",
+            source_key,
+            folder_renames.len()
+        );
+    }
+
     // 第二阶段：按批次处理视频文件（每批 10 个）
     let batch_size = 10;
     let video_prompt_hint = if !video_prompt_override.is_empty() {
@@ -3083,7 +3738,7 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
             "[{}] 处理视频批次 {}/{}: {} 个文件",
             source_key,
             batch_idx + 1,
-            (video_files.len() + batch_size - 1) / batch_size,
+            video_files.len().div_ceil(batch_size),
             batch.len()
         );
 
@@ -3113,7 +3768,7 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
             "[{}] 处理音频批次 {}/{}: {} 个文件",
             source_key,
             batch_idx + 1,
-            (audio_files.len() + batch_size - 1) / batch_size,
+            audio_files.len().div_ceil(batch_size),
             batch.len()
         );
 
@@ -3133,6 +3788,43 @@ pub async fn batch_ai_rename_for_source(video_source: &VideoSourceEnum, connecti
             Err(e) => {
                 warn!("[{}] 音频批次 {} API 调用失败: {}", source_key, batch_idx + 1, e);
                 failed_count += batch.len();
+            }
+        }
+    }
+
+    // 处理多P视频文件夹重命名（在文件重命名之后执行，避免路径中途失效）
+    if !folder_renames.is_empty() {
+        info!(
+            "[{}] 开始处理 {} 个多P视频文件夹的重命名",
+            source_key,
+            folder_renames.len()
+        );
+        for (batch_idx, batch) in folder_renames.chunks(batch_size).enumerate() {
+            info!(
+                "[{}] 处理文件夹批次 {}/{}: {} 个文件夹",
+                source_key,
+                batch_idx + 1,
+                folder_renames.len().div_ceil(batch_size),
+                batch.len()
+            );
+            match ai_rename::ai_generate_folder_names_batch(&cfg.ai_rename, &source_key, batch, video_prompt_hint).await
+            {
+                Ok(new_names) => {
+                    for (folder, new_name) in batch.iter().zip(new_names.iter()) {
+                        match ai_rename::apply_ai_rename_folder(connection, &source_key, folder, new_name).await {
+                            Ok(true) => renamed_count += 1,
+                            Ok(false) => skipped_count += 1,
+                            Err(e) => {
+                                warn!("[{}] 文件夹重命名失败 {}: {}", source_key, folder.current_name, e);
+                                failed_count += 1;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("[{}] 文件夹批次 {} AI 调用失败: {}", source_key, batch_idx + 1, e);
+                    failed_count += batch.len();
+                }
             }
         }
     }
@@ -3201,11 +3893,25 @@ async fn apply_ai_rename(
         return Ok(false);
     }
 
+    // 视频文件按命名模板补全 AI 名字中缺失的变量内容（如 {{bvid}}/{{pubtime}}），
+    // 单P用 page_name、多P用 multi_page_name、番剧用 bangumi_name；音频不附加
+    let page_template = if file.ctx.is_bangumi {
+        cfg.bangumi_name.as_ref()
+    } else if !file.single_page {
+        cfg.multi_page_name.as_ref()
+    } else {
+        cfg.page_name.as_ref()
+    };
+    let mut final_stem = if file.ctx.is_audio {
+        new_stem.to_string()
+    } else {
+        ai_rename::append_missing_template_variables(new_stem, page_template, &file.ctx)
+    };
+    let base_stem = final_stem.clone();
     // 检查目标文件是否已存在，若冲突则追加 bvid
-    let mut final_stem = new_stem.to_string();
     let mut new_path = page_path.with_file_name(format!("{}.{}", final_stem, file.ext));
     if new_path.exists() && new_path != page_path {
-        final_stem = format!("{}-{}", new_stem, file.bvid);
+        final_stem = format!("{}-{}", base_stem, file.bvid);
         new_path = page_path.with_file_name(format!("{}.{}", final_stem, file.ext));
         info!(
             "[{}] AI 重命名检测到文件冲突，追加BV号: {} -> {}",
@@ -3223,9 +3929,9 @@ async fn apply_ai_rename(
         warn!("[{}] AI 重命名侧车文件失败: {}", source_key, e);
     }
 
-    // 更新 NFO 文件内容
+    // 更新 NFO 文件内容（标题用 AI 名，不含补全/去重后缀）
     let new_nfo_path = new_path.with_extension("nfo");
-    if let Err(e) = ai_rename::update_nfo_content(&new_nfo_path, &final_stem) {
+    if let Err(e) = ai_rename::update_nfo_content(&new_nfo_path, new_stem) {
         warn!("[{}] AI 更新NFO内容失败: {}", source_key, e);
     }
 
@@ -3239,9 +3945,25 @@ async fn apply_ai_rename(
     let final_path = if should_rename_folder {
         if let Some(old_dir) = new_path.parent() {
             if let Some(parent_dir) = old_dir.parent() {
-                let mut target_dir = parent_dir.join(&final_stem);
+                // 单P文件夹补全缺失的模板变量（如 {{bvid}}/{{pubtime}}），避免 AI 重命名把变量内容清除掉。
+                // 依次按「视频文件夹命名模板」与「单P文件名模板」补全：视频模板未配置这些变量时，
+                // 单P文件名模板（默认 {{pubtime}}-{{bvid}}）中的变量仍会附加到文件夹名上。
+                let folder_stem = if file.ctx.is_audio {
+                    final_stem.clone()
+                } else if file.ctx.is_bangumi {
+                    ai_rename::append_missing_template_variables(
+                        &final_stem,
+                        cfg.bangumi_folder_name.as_ref(),
+                        &file.ctx,
+                    )
+                } else {
+                    let with_folder =
+                        ai_rename::append_missing_template_variables(&final_stem, cfg.video_name.as_ref(), &file.ctx);
+                    ai_rename::append_missing_template_variables(&with_folder, cfg.page_name.as_ref(), &file.ctx)
+                };
+                let mut target_dir = parent_dir.join(&folder_stem);
                 if target_dir.exists() && target_dir != old_dir {
-                    target_dir = parent_dir.join(format!("{}-{}", &final_stem, file.bvid));
+                    target_dir = parent_dir.join(format!("{}-{}", folder_stem, file.bvid));
                 }
 
                 if target_dir != old_dir {
@@ -3591,6 +4313,10 @@ struct DownloadPageArgs<'a> {
     filter_option: &'a FilterOption,
     inline_total_file_size_bytes: Arc<TokioMutex<Option<i64>>>,
     inline_chapters_split: Arc<TokioMutex<bool>>,
+    inline_skip_reason: Arc<TokioMutex<Option<String>>>,
+    inline_skip_reason_touched: Arc<TokioMutex<bool>>,
+    /// 本轮下载使用的暂存根目录（留空表示不使用暂存目录，与旧版本行为一致）
+    staging_root: Option<PathBuf>,
 }
 
 fn video_status_should_run_nfo(separate_status: &[bool; 5]) -> bool {
@@ -3599,6 +4325,237 @@ fn video_status_should_run_nfo(separate_status: &[bool; 5]) -> bool {
 
 fn video_status_should_run_upper_face(separate_status: &[bool; 5]) -> bool {
     separate_status[VIDEO_STATUS_UPPER_FACE_INDEX]
+}
+
+/// 迁移计划里的单个文件移动（纯数据，不含任何 IO）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageRelocation {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+/// 参与迁移决策的单个分页候选信息。
+#[derive(Debug, Clone)]
+struct PageRelocationCandidate {
+    old_path: PathBuf,
+    target_path: PathBuf,
+    old_exists: bool,
+    target_exists: bool,
+    sidecar_names: Vec<String>,
+}
+
+/// 迁移时一并搬运的同 stem 附属文件后缀（字幕/元数据/封面）。
+const RELOCATION_SIDECAR_SUFFIXES: [&str; 5] = [".ass", ".srt", ".nfo", "-thumb.jpg", "-fanart.jpg"];
+
+/// 判断目录里的某个文件名是否是旧分页（stem 等于 `old_stem`）的附属文件，
+/// 返回需要拼到新 stem 后面的后缀部分。
+fn relocation_sidecar_remainder<'a>(name: &'a str, old_stem: &str) -> Option<&'a str> {
+    let remainder = name.strip_prefix(old_stem)?;
+    if !(remainder.starts_with('.') || remainder.starts_with('-')) {
+        return None;
+    }
+    RELOCATION_SIDECAR_SUFFIXES
+        .iter()
+        .any(|suffix| remainder.ends_with(suffix))
+        .then_some(remainder)
+}
+
+/// 纯函数：算出需要迁移的文件清单（不含 IO 与数据库操作，方便单测）。
+fn plan_page_relocations(
+    enabled: bool,
+    video_root: &Path,
+    season_path: &Path,
+    candidates: &[PageRelocationCandidate],
+) -> Vec<PageRelocation> {
+    if !enabled {
+        return Vec::new();
+    }
+    let mut relocations = Vec::new();
+    for candidate in candidates {
+        if !candidate.old_exists || candidate.target_exists || candidate.old_path == candidate.target_path {
+            continue;
+        }
+        // 只处理「文件直接在视频根目录、目标在 Season 目录」这一种结构变化，
+        // 已经在 Season 子目录里的页不会再被搬第二遍。
+        if candidate.old_path.parent() != Some(video_root) || candidate.target_path.parent() != Some(season_path) {
+            continue;
+        }
+        let Some(old_stem) = candidate.old_path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(new_stem) = candidate.target_path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        relocations.push(PageRelocation {
+            from: candidate.old_path.clone(),
+            to: candidate.target_path.clone(),
+        });
+        for name in &candidate.sidecar_names {
+            if let Some(remainder) = relocation_sidecar_remainder(name, old_stem) {
+                relocations.push(PageRelocation {
+                    from: video_root.join(name),
+                    to: season_path.join(format!("{new_stem}{remainder}")),
+                });
+            }
+        }
+    }
+    relocations
+}
+
+/// 列出目录下的普通文件名（用于匹配同 stem 的附属文件，读取失败时返回空列表）。
+async fn collect_relocation_sidecar_names(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(mut entries) = fs::read_dir(dir).await else {
+        return names;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_type().await.map(|kind| kind.is_file()).unwrap_or(false) {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    names
+}
+
+/// 移动单个文件：优先 rename，失败（如跨设备 EXDEV）时回退为复制后删除。
+async fn move_relocation_file(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("创建目标目录失败: {}", parent.display()))?;
+    }
+    match fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            fs::copy(from, to).await.with_context(|| {
+                format!(
+                    "迁移文件失败（rename 与 copy 均失败，rename 错误: {rename_error}）: {}",
+                    from.display()
+                )
+            })?;
+            if let Err(remove_error) = fs::remove_file(from).await {
+                warn!(
+                    "迁移文件已复制但删除旧文件失败: {} (err={remove_error})",
+                    from.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 结构变化自愈：把仍留在视频根目录、按旧结构命名的分页文件迁入 Season 目录，
+/// 并同步更新数据库里的分页路径。任何单页失败都只记日志，不阻断本次下载。
+async fn relocate_legacy_pages_into_season(
+    config: &crate::config::Config,
+    video_source: &VideoSourceEnum,
+    video_model: &video::Model,
+    pages: &mut [page::Model],
+    connection: &DatabaseConnection,
+    base_path: &Path,
+    season_folder: Option<&str>,
+) {
+    if !config.auto_reorganize_pages || season_folder.is_none() || video_model.single_page.unwrap_or(true) {
+        return;
+    }
+    // 番剧、合集与「UP主合集」模式使用各自的目录命名规则，这里只处理普通投稿多P的 Season 结构变化。
+    if matches!(
+        video_source,
+        VideoSourceEnum::BangumiSource(_) | VideoSourceEnum::Collection(_)
+    ) || config.collection_folder_mode.as_ref() == "up_seasonal"
+    {
+        return;
+    }
+    let Some(video_root) = base_path.parent() else {
+        return;
+    };
+    let sidecar_names = collect_relocation_sidecar_names(video_root).await;
+    let mut candidates = Vec::new();
+    for page_model in pages.iter() {
+        // 仍待下载的页先不动：它可能就是要重新下载，提前搬走旧文件会打乱重下判断。
+        let should_run_page = PageStatus::from(page_model.download_status).should_run();
+        if should_run_page.iter().any(|needs_download| *needs_download) {
+            continue;
+        }
+        let Some(old_path) = page_model
+            .path
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        let page_args = page_format_args(video_model, page_model);
+        let Ok(rendered) = crate::config::with_config(|bundle| bundle.render_multi_page_template(&page_args)) else {
+            debug!("分页文件迁移：模板渲染失败，跳过 page_id={}", page_model.id);
+            continue;
+        };
+        let base_name =
+            crate::utils::filenamify::cap_path_segments_bytes(&rendered, crate::utils::filenamify::MAX_BASENAME_BYTES);
+        let extension = old_path.extension().and_then(|value| value.to_str()).unwrap_or("mp4");
+        let target_path = base_path.join(format!("{base_name}.{extension}"));
+        candidates.push(PageRelocationCandidate {
+            old_exists: old_path.is_file(),
+            target_exists: target_path.exists(),
+            old_path,
+            target_path,
+            sidecar_names: sidecar_names.clone(),
+        });
+    }
+    for candidate in &candidates {
+        if candidate.old_exists && candidate.target_exists {
+            warn!(
+                "分页文件已存在 Season 目录，跳过迁移: {} -> {}",
+                candidate.old_path.display(),
+                candidate.target_path.display()
+            );
+        }
+    }
+    let relocations = plan_page_relocations(config.auto_reorganize_pages, video_root, base_path, &candidates);
+    if relocations.is_empty() {
+        return;
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for relocation in &relocations {
+        match move_relocation_file(&relocation.from, &relocation.to).await {
+            Ok(()) => moved.push((relocation.from.clone(), relocation.to.clone())),
+            Err(error) => warn!(
+                "迁移分页文件失败（不影响本次下载）: {} -> {}: {error:#}",
+                relocation.from.display(),
+                relocation.to.display()
+            ),
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    for page_model in pages.iter_mut() {
+        let Some(current_path) = page_model.path.as_deref().map(PathBuf::from) else {
+            continue;
+        };
+        let Some((_, new_path)) = moved.iter().find(|(from, _)| *from == current_path) else {
+            continue;
+        };
+        let new_path_string = new_path.to_string_lossy().to_string();
+        let active = page::ActiveModel {
+            id: Set(page_model.id),
+            path: Set(Some(new_path_string.clone())),
+            ..Default::default()
+        };
+        match page::Entity::update(active).exec(connection).await {
+            Ok(_) => {
+                info!(
+                    "已将已有分页文件迁入 Season 结构: {} -> {}",
+                    current_path.display(),
+                    new_path.display()
+                );
+                page_model.path = Some(new_path_string);
+            }
+            Err(error) => warn!(
+                "分页文件已迁移但更新数据库路径失败: page_id={}, err={error}",
+                page_model.id
+            ),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3621,6 +4578,21 @@ async fn download_video_pages(
         _ = token.cancelled() => return Err(anyhow!("Download cancelled")),
         permit = semaphore.acquire() => permit.context("acquire semaphore failed")?,
     };
+
+    // 漫画：一话 = 一个 video、一页 = 一个 page，产物是该话的 CBZ。
+    // 取流 / 合并 / NFO / 弹幕这些通用步骤对漫画都不适用，直接走漫画专用链路。
+    if matches!(video_source, VideoSourceEnum::MangaSource(_)) {
+        return crate::manga_download::download_manga_chapter(
+            video_source,
+            video_model,
+            pages,
+            connection,
+            bili_client,
+            token,
+        )
+        .await;
+    }
+
     let mut status = VideoStatus::from(video_model.download_status);
     let separate_status = status.should_run();
     let should_run_video_nfo = video_status_should_run_nfo(&separate_status);
@@ -3828,8 +4800,7 @@ async fn download_video_pages(
     let is_collection = is_collection_source || is_submission_collection_video;
 
     // 为番剧获取API数据用于NFO生成
-    let season_info = if is_bangumi && video_model.season_id.is_some() {
-        let season_id = video_model.season_id.as_ref().unwrap();
+    let season_info = if let (true, Some(season_id)) = (is_bangumi, video_model.season_id.as_ref()) {
         match get_season_info_from_api(bili_client, season_id, token.clone()).await {
             Ok(info) => {
                 debug!("成功获取番剧 {} 的API信息用于NFO生成", info.title);
@@ -4641,13 +5612,13 @@ async fn download_video_pages(
         };
 
     // 先处理NFO生成（独立执行，避免tokio::join!类型问题）
-    let nfo_result = if is_bangumi && season_info.is_some() {
+    let nfo_result = if let (true, Some(season_info)) = (is_bangumi, season_info.as_ref()) {
         // 番剧且有API数据：使用API驱动的NFO生成
         // 注意：启用Season结构时，bangumi_folder_path已经指向系列根目录
         generate_bangumi_video_nfo(
             should_run_video_nfo && bangumi_folder_path.is_some() && should_download_bangumi_nfo,
             &video_model,
-            season_info.as_ref().unwrap(),
+            season_info,
             bangumi_folder_path.as_ref().unwrap().join("tvshow.nfo"),
         )
         .await
@@ -4930,20 +5901,20 @@ async fn download_video_pages(
             let season_uniqueid_override = season_lists_link_override.clone();
             let suppress_collection_season_label_in_title = season_folder.is_some();
 
-            generate_collection_video_nfo(
-                should_generate_collection_tvshow_nfo,
-                should_generate_collection_season_nfo,
-                suppress_collection_season_label_in_title,
-                &video_model,
-                collection_name.as_deref(),
-                season_collection_name.as_deref(),
-                collection_cover.as_deref(),
-                tvshow_intro.as_deref(),
-                collection_plot_link_override.as_deref(),
-                collection_uniqueid_override.as_deref(),
-                season_lists_link_override.as_deref(),
-                season_uniqueid_override.as_deref(),
-                if let Some(ref bangumi_path) = bangumi_folder_path {
+            generate_collection_video_nfo(CollectionNfoInput {
+                should_generate_tvshow_nfo: should_generate_collection_tvshow_nfo,
+                should_generate_season_nfo: should_generate_collection_season_nfo,
+                suppress_season_label_in_title: suppress_collection_season_label_in_title,
+                video_model: &video_model,
+                collection_name: collection_name.as_deref(),
+                season_collection_name: season_collection_name.as_deref(),
+                collection_cover: collection_cover.as_deref(),
+                upper_intro: tvshow_intro.as_deref(),
+                plot_link_override: collection_plot_link_override.as_deref(),
+                uniqueid_override: collection_uniqueid_override.as_deref(),
+                season_plot_link_override: season_lists_link_override.as_deref(),
+                season_uniqueid_override: season_uniqueid_override.as_deref(),
+                nfo_path: if let Some(ref bangumi_path) = bangumi_folder_path {
                     // 多P视频或合集使用Season结构时，tvshow.nfo放在视频根目录
                     if multi_page_like_use_season_structure || collection_use_root_season_structure {
                         bangumi_path.join("tvshow.nfo")
@@ -4964,16 +5935,16 @@ async fn download_video_pages(
                         base_path.join(format!("{}.nfo", video_base_name))
                     }
                 },
-                current_nfo_season_number,
-                Some(nfo_stats.total_seasons),
-                Some(nfo_stats.total_episodes),
-                Some(nfo_stats.season_total_episodes),
-                if season_folder.is_some() {
+                season_number: current_nfo_season_number,
+                total_seasons: Some(nfo_stats.total_seasons),
+                total_episodes: Some(nfo_stats.total_episodes),
+                season_total_episodes: Some(nfo_stats.season_total_episodes),
+                season_nfo_path: if season_folder.is_some() {
                     Some(base_path.join("season.nfo"))
                 } else {
                     None
                 },
-            )
+            })
             .await
         } else {
             // 普通视频或番剧：使用原有逻辑
@@ -5112,10 +6083,9 @@ async fn download_video_pages(
         None
     };
 
-    let allow_collection_asset_video_cover_fallback = !(is_collection
-        && collection_use_season_structure
-        && season_folder.is_some()
-        && matches!(video_source, VideoSourceEnum::Collection(_)));
+    // 合集接口不一定返回独立封面；没有时回退到当前视频封面，避免 Emby/Jellyfin
+    // 因为根目录缺少 poster/folder 显示成黑框。现在统一允许这个回退。
+    let allow_collection_asset_video_cover_fallback = true;
 
     // 根目录 folder.jpg / poster.jpg 的头像规则：
     // - 投稿源“同UP合集分季”使用 UP 头像
@@ -5137,50 +6107,53 @@ async fn download_video_pages(
         };
 
     // 为有Season文件夹的番剧生成season.nfo（无论是否启用统一结构）
-    let season_nfo_result = if is_bangumi && season_info.is_some() && season_folder.is_some() {
-        let config = crate::config::reload_config();
+    let season_nfo_result =
+        if let (true, Some(season_info)) = (is_bangumi && season_folder.is_some(), season_info.as_ref()) {
+            let config = crate::config::reload_config();
 
-        // 确定使用的season_number
-        let season_number = if config.bangumi_use_season_structure {
-            // 启用统一结构：使用从番剧名称提取的季度编号
-            let series_title = season_info.as_ref().unwrap().title.as_str();
-            let (_, extracted_season_number) =
-                crate::utils::bangumi_name_extractor::BangumiNameExtractor::extract_series_name_and_season(
-                    series_title,
-                    None, // 不提供season_title，让提取器从完整标题中识别
-                );
-            extracted_season_number
+            // 确定使用的season_number
+            let season_number = if config.bangumi_use_season_structure {
+                // 启用统一结构：使用从番剧名称提取的季度编号
+                let series_title = season_info.title.as_str();
+                let (_, extracted_season_number) =
+                    crate::utils::bangumi_name_extractor::BangumiNameExtractor::extract_series_name_and_season(
+                        series_title,
+                        None, // 不提供season_title，让提取器从完整标题中识别
+                    );
+                extracted_season_number
+            } else {
+                // 未启用统一结构：使用video_model中的原始season_number
+                video_model.season_number.unwrap_or(1) as u32
+            };
+
+            let series_title = season_info.title.as_str();
+            info!("番剧「{}」使用季度编号: {}", series_title, season_number);
+
+            // season.nfo 属于视频级 NFO，跟随 VideoStatus[1] 重置。
+            let should_generate_season_nfo = should_run_video_nfo;
+
+            generate_bangumi_season_nfo(
+                should_generate_season_nfo,
+                &video_model,
+                season_info,
+                base_path.clone(),
+                season_number,
+            )
+            .await
         } else {
-            // 未启用统一结构：使用video_model中的原始season_number
-            video_model.season_number.unwrap_or(1) as u32
+            Ok(ExecutionStatus::Skipped)
         };
-
-        let series_title = season_info.as_ref().unwrap().title.as_str();
-        info!("番剧「{}」使用季度编号: {}", series_title, season_number);
-
-        // season.nfo 属于视频级 NFO，跟随 VideoStatus[1] 重置。
-        let should_generate_season_nfo = should_run_video_nfo;
-
-        generate_bangumi_season_nfo(
-            should_generate_season_nfo,
-            &video_model,
-            season_info.as_ref().unwrap(),
-            base_path.clone(),
-            season_number,
-        )
-        .await
-    } else {
-        Ok(ExecutionStatus::Skipped)
-    };
 
     // 为启用Season结构的番剧下载季度级图片
     // 只有第一个集（should_download_upper=true）才负责下载Season级别图片
-    let season_images_result = if is_bangumi && season_info.is_some() && should_download_upper && !disable_tvshow_assets
-    {
+    let season_images_result = if let (true, Some(season_info)) = (
+        is_bangumi && should_download_upper && !disable_tvshow_assets,
+        season_info.as_ref(),
+    ) {
         let config = crate::config::reload_config();
         if config.bangumi_use_season_structure {
             // 启用统一结构：使用从番剧名称提取的季度编号
-            let series_title = season_info.as_ref().unwrap().title.as_str();
+            let series_title = season_info.title.as_str();
             let (_, extracted_season_number) =
                 crate::utils::bangumi_name_extractor::BangumiNameExtractor::extract_series_name_and_season(
                     series_title,
@@ -5209,7 +6182,7 @@ async fn download_video_pages(
             );
 
             // 季度级图片：thumb使用横版封面，fanart使用竖版封面
-            let season_info_ref = season_info.as_ref().unwrap();
+            let season_info_ref = season_info;
             // thumb使用横版封面（优先级：横版封面 > 专门背景图 > 竖版封面 > 新EP封面截图）
             let season_thumb_url = season_info_ref
                 .horizontal_cover_169
@@ -5348,19 +6321,16 @@ async fn download_video_pages(
             },
             &video_model,
             downloader,
-            if is_bangumi && bangumi_folder_path.is_some() {
+            if let (true, Some(bangumi_folder)) = (is_bangumi, bangumi_folder_path.as_ref()) {
                 // 番剧封面放在番剧文件夹根目录
                 let config = crate::config::reload_config();
                 if config.bangumi_use_season_structure {
                     // 启用统一Season结构时，跳过带番剧名的图片下载
                     // 使用一个不存在的路径，这样下载会被跳过
-                    bangumi_folder_path.as_ref().unwrap().join("__skip_download__")
+                    bangumi_folder.join("__skip_download__")
                 } else {
                     // 未启用统一Season结构时，保持原有逻辑
-                    bangumi_folder_path
-                        .as_ref()
-                        .unwrap()
-                        .join(format!("{}-thumb.jpg", bangumi_base_name))
+                    bangumi_folder.join(format!("{}-thumb.jpg", bangumi_base_name))
                 }
             } else {
                 // 多P视频或合集使用Season结构时，封面放在视频根目录
@@ -5375,19 +6345,16 @@ async fn download_video_pages(
                     base_path.join(format!("{}-thumb.jpg", video_base_name))
                 }
             },
-            if is_bangumi && bangumi_folder_path.is_some() {
+            if let (true, Some(bangumi_folder)) = (is_bangumi, bangumi_folder_path.as_ref()) {
                 // 番剧fanart放在番剧文件夹根目录
                 let config = crate::config::reload_config();
                 if config.bangumi_use_season_structure {
                     // 启用统一Season结构时，跳过带番剧名的图片下载
                     // 使用一个不存在的路径，这样下载会被跳过
-                    bangumi_folder_path.as_ref().unwrap().join("__skip_download__")
+                    bangumi_folder.join("__skip_download__")
                 } else {
                     // 未启用统一Season结构时，保持原有逻辑
-                    bangumi_folder_path
-                        .as_ref()
-                        .unwrap()
-                        .join(format!("{}-fanart.jpg", bangumi_base_name))
+                    bangumi_folder.join(format!("{}-fanart.jpg", bangumi_base_name))
                 }
             } else {
                 // 多P视频或合集使用Season结构时，fanart放在视频根目录
@@ -5404,8 +6371,7 @@ async fn download_video_pages(
             },
             token.clone(),
             // thumb URL选择逻辑：番剧使用横版封面，合集和普通视频使用默认封面
-            if is_bangumi && season_info.is_some() {
-                let season = season_info.as_ref().unwrap();
+            if let (true, Some(season)) = (is_bangumi, season_info.as_ref()) {
                 let thumb_url = season
                     .horizontal_cover_169
                     .as_deref()
@@ -5435,8 +6401,7 @@ async fn download_video_pages(
                 None
             },
             // fanart URL选择逻辑：番剧使用竖版封面，普通视频复用poster
-            if is_bangumi && season_info.is_some() {
-                let season = season_info.as_ref().unwrap();
+            if let (true, Some(season)) = (is_bangumi, season_info.as_ref()) {
                 let fanart_url = season.cover.as_deref().filter(|s| !s.is_empty());
 
                 debug!("番剧「{}」fanart选择逻辑:", video_model.name);
@@ -5467,9 +6432,9 @@ async fn download_video_pages(
             },
             &video_model,
             downloader,
-            if is_bangumi && bangumi_folder_path.is_some() {
+            if let (true, Some(bangumi_folder)) = (is_bangumi, bangumi_folder_path.as_ref()) {
                 // 番剧根目录的 poster.jpg
-                bangumi_folder_path.as_ref().unwrap().join("poster.jpg")
+                bangumi_folder.join("poster.jpg")
             } else {
                 // 多P视频或合集根目录的 poster.jpg
                 if multi_page_like_use_season_structure || collection_use_root_season_structure {
@@ -5483,8 +6448,7 @@ async fn download_video_pages(
             },
             token.clone(),
             // 使用竖版封面作为主封面
-            if is_bangumi && season_info.is_some() {
-                let season = season_info.as_ref().unwrap();
+            if let (true, Some(season)) = (is_bangumi, season_info.as_ref()) {
                 let poster_url = season
                     .series_cover
                     .as_deref()
@@ -5520,9 +6484,9 @@ async fn download_video_pages(
             },
             &video_model,
             downloader,
-            if is_bangumi && bangumi_folder_path.is_some() {
+            if let (true, Some(bangumi_folder)) = (is_bangumi, bangumi_folder_path.as_ref()) {
                 // 番剧根目录的 folder.jpg
-                bangumi_folder_path.as_ref().unwrap().join("folder.jpg")
+                bangumi_folder.join("folder.jpg")
             } else {
                 // 多P视频或合集根目录的 folder.jpg
                 if multi_page_like_use_season_structure || collection_use_root_season_structure {
@@ -5536,8 +6500,7 @@ async fn download_video_pages(
             },
             token.clone(),
             // 使用竖版封面作为主封面
-            if is_bangumi && season_info.is_some() {
-                let season = season_info.as_ref().unwrap();
+            if let (true, Some(season)) = (is_bangumi, season_info.as_ref()) {
                 let folder_url = season
                     .series_cover
                     .as_deref()
@@ -5577,6 +6540,24 @@ async fn download_video_pages(
     );
     let inline_total_file_size_bytes = Arc::new(TokioMutex::new(None));
     let inline_chapters_split = Arc::new(TokioMutex::new(false));
+    let inline_skip_reason = Arc::new(TokioMutex::new(None));
+    let inline_skip_reason_touched = Arc::new(TokioMutex::new(false));
+    // 结构变化自愈：单P先下载、之后追加分P（或模板改成 Season 结构）时，
+    // 旧的分页文件会留在视频根目录，这里在下载新分页前把它们迁进 Season 目录。
+    let mut pages = pages;
+    relocate_legacy_pages_into_season(
+        &current_config,
+        video_source,
+        &final_video_model,
+        &mut pages,
+        connection,
+        &base_path,
+        season_folder.as_deref(),
+    )
+    .await;
+    // 下载暂存目录：留空时按视频源目录自动派生（默认开启），整轮只解析一次后逐层传递。
+    let download_staging_root =
+        prepare_download_staging_root(&current_config, Some(video_source.path()), &base_path, Some(connection)).await;
     let res_5_fut = Box::pin(
         // 分发并执行分 P 下载的任务
         dispatch_download_page(
@@ -5594,6 +6575,9 @@ async fn download_video_pages(
                 filter_option,
                 inline_total_file_size_bytes: inline_total_file_size_bytes.clone(),
                 inline_chapters_split: inline_chapters_split.clone(),
+                inline_skip_reason: inline_skip_reason.clone(),
+                inline_skip_reason_touched: inline_skip_reason_touched.clone(),
+                staging_root: download_staging_root.clone(),
             },
             token.clone(),
         ),
@@ -5603,6 +6587,43 @@ async fn download_video_pages(
         tokio::join!(res_1_fut, res_2_fut, res_folder_fut, res_3_fut, res_4_fut, res_5_fut);
     let inline_total_file_size_bytes = inline_total_file_size_bytes.lock().await.take();
     let inline_chapters_split = *inline_chapters_split.lock().await;
+    let inline_skip_reason = inline_skip_reason.lock().await.take();
+    let inline_skip_reason_touched = *inline_skip_reason_touched.lock().await;
+
+    // Season 结构的合集/多P根目录补 Emby 常用图片别名。主封面已按
+    // collection.cover -> 当前视频封面回退生成，这里同步出背景图条目，
+    // 避免媒体库详情页只有文字没有图片。
+    if !is_bangumi && season_folder.is_some() {
+        let root_dir = base_path.parent().unwrap_or(&base_path);
+        let folder_cover = root_dir.join("folder.jpg");
+        let poster_cover = root_dir.join("poster.jpg");
+        let is_non_empty_file = |path: &Path| {
+            std::fs::metadata(path)
+                .map(|metadata| metadata.is_file() && metadata.len() > 0)
+                .unwrap_or(false)
+        };
+        let cover = if is_non_empty_file(&folder_cover) {
+            Some(folder_cover)
+        } else if is_non_empty_file(&poster_cover) {
+            Some(poster_cover)
+        } else {
+            None
+        };
+        if let Some(cover) = cover {
+            for name in ["fanart.jpg", "landscape.jpg"] {
+                let target = root_dir.join(name);
+                let exists = tokio::fs::metadata(&target)
+                    .await
+                    .map(|metadata| metadata.is_file() && metadata.len() > 0)
+                    .unwrap_or(false);
+                if !exists {
+                    if let Err(error) = tokio::fs::copy(&cover, &target).await {
+                        debug!(path = %target.display(), %error, "合集根目录图片别名生成失败");
+                    }
+                }
+            }
+        }
+    }
 
     // 兼容命名：根目录补充“根目录名-thumb/fanart”，例如：
     // - 投稿源同UP合集分季：浅影阿_合集-thumb.jpg / 浅影阿_合集-fanart.jpg（使用 UP 头像）
@@ -5874,6 +6895,10 @@ async fn download_video_pages(
             ExecutionStatus::Skipped => debug!("处理视频「{}」{}已成功过，跳过", &video_model.name, task_name),
             ExecutionStatus::Succeeded => debug!("处理视频「{}」{}成功", &video_model.name, task_name),
             ExecutionStatus::Cancelled => info!("处理视频「{}」{}因用户暂停而终止", &video_model.name, task_name),
+            ExecutionStatus::RetryLater(e) => info!(
+                "处理视频「{}」{}结果暂不完整，将在后续扫描有限次重试: {:#}",
+                &video_model.name, task_name, e
+            ),
             ExecutionStatus::Ignored(e) => {
                 let error_msg = e.to_string();
                 if !error_msg.contains("status code: 87007") {
@@ -6138,6 +7163,11 @@ async fn download_video_pages(
     if inline_chapters_split {
         video_active_model.single_page = Set(Some(false));
     }
+    // 未达最低分辨率/质量等主动跳过：仅在本轮实际执行过分P下载时写入视频级跳过原因
+    // （成功下载会清除旧标记；未执行分P下载时保留原有标记，避免重试封面/头像时误清）
+    if inline_skip_reason_touched {
+        video_active_model.skip_reason = Set(inline_skip_reason);
+    }
     video_active_model.total_file_size_bytes = Set(inline_total_file_size_bytes.or_else(|| {
         latest_video_snapshot
             .as_ref()
@@ -6158,6 +7188,84 @@ struct PageDownloadOutcome {
     persistence: PagePersistenceDecision,
     video_total_file_size_bytes_override: Option<i64>,
     split_chapters: bool,
+    skip_reason: Option<String>,
+    /// 本页未完成（失败/被忽略/被取消）的子任务说明，用于视频级失败汇总里写明具体原因，
+    /// 避免只留下「分页下载失败，状态码: 0」这种没有信息量的报错。
+    subtask_notes: Vec<String>,
+    /// 除「字幕结果待重试」以外，是否还有真正未完成/失败的子任务。
+    /// 字幕是可选 sidecar，它的有限次重试不应把整个视频判成下载失败并推送错误通知；
+    /// 但视频级「分 P 下载」状态必须保持可重试，否则下一轮根本不会遍历分页。
+    non_retry_incomplete: bool,
+}
+
+/// 汇总单页中“未完成”的子任务说明：哪些子任务为什么没完成（失败原因 / 被忽略原因）。
+fn incomplete_subtask_notes(results: &[ExecutionStatus], status_offsets: &[u32; 5]) -> Vec<String> {
+    const TASK_NAMES: [&str; 5] = ["封面", "视频", "详情", "弹幕", "字幕"];
+
+    let mut notes = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        let Some(status) = status_offsets.get(index).copied() else {
+            continue;
+        };
+        if status == STATUS_OK {
+            continue;
+        }
+
+        let task_name = TASK_NAMES[index];
+        let note = match result {
+            ExecutionStatus::ClassifiedFailed(classified) => format!(
+                "{}失败({}): {}",
+                task_name,
+                classified.error_type,
+                summarize_message(&classified.message, 90)
+            ),
+            ExecutionStatus::Failed(err) | ExecutionStatus::FixedFailed(_, err) => {
+                format!("{}失败: {}", task_name, summarize_message(&format!("{:#}", err), 90))
+            }
+            ExecutionStatus::Ignored(err) => format!(
+                "{}被忽略(状态未推进): {}",
+                task_name,
+                summarize_message(&format!("{:#}", err), 90)
+            ),
+            ExecutionStatus::Cancelled => format!("{}因暂停被取消，未完成", task_name),
+            ExecutionStatus::RetryLater(err) => format!(
+                "{}结果暂不完整(有限次重试): {}",
+                task_name,
+                summarize_message(&format!("{:#}", err), 90)
+            ),
+            _ => format!("{}未完成({})", task_name, describe_subtask_status(status)),
+        };
+        notes.push(note);
+    }
+    notes
+}
+
+/// 视频级「未完成」是否仅由字幕的有限次重试引起。
+///
+/// 这种状态不能按下载失败打 error 并推送通知（本来没字幕的视频会连续误报），
+/// 但也不能按成功收尾——视频级「分 P 下载」一旦置为 STATUS_OK，下一轮
+/// `dispatch_download_page` 直接 Skipped，分页根本不会被遍历，字幕重试也就失效了。
+fn subtitle_retry_is_only_incomplete(
+    target_status: u32,
+    has_non_retry_incomplete: bool,
+    failed_pages_empty: bool,
+) -> bool {
+    target_status != STATUS_OK && !has_non_retry_incomplete && failed_pages_empty
+}
+
+/// 取错误文本第一行并按字符数截短，用于拼进汇总信息（保持单行、别撑爆日志）。
+fn summarize_message(message: &str, max_chars: usize) -> String {
+    let first_line = message
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+
+    let mut summary: String = first_line.chars().take(max_chars).collect();
+    if first_line.chars().count() > max_chars {
+        summary.push('…');
+    }
+    summary
 }
 
 fn active_value_matches<T>(value: &sea_orm::ActiveValue<T>, original: &T) -> bool
@@ -6254,6 +7362,7 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
             let downloader = args.downloader;
             let base_path = args.base_path;
             let filter_option = args.filter_option;
+            let staging_root = args.staging_root.clone();
             let chapter_episode_plan = args.chapter_episode_plans.get(&page_model.id).cloned();
             async move {
                 let result = download_page(
@@ -6265,6 +7374,7 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
                     semaphore_clone.as_ref(),
                     downloader,
                     base_path,
+                    staging_root.as_deref(),
                     chapter_episode_plan,
                     filter_option,
                     token_clone,
@@ -6277,7 +7387,10 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
         .collect::<FuturesUnordered<_>>();
     let (mut download_abort_reason, mut target_status) = (None, STATUS_OK);
     let mut cancelled_by_user = false;
+    // 是否存在「字幕有限次重试」以外的真实未完成子任务，用于区分可恢复的空字幕与下载失败。
+    let mut has_non_retry_incomplete = false;
     let mut failed_pages: Vec<String> = Vec::new(); // 收集失败的分页信息
+    let mut incomplete_pages: Vec<String> = Vec::new(); // 收集未完成分页的具体原因（含被忽略的子任务）
     let mut changed_pages: Vec<page::ActiveModel> = Vec::new();
     let mut should_recompute_video_total_size = false;
     let mut video_total_file_size_bytes_override: Option<i64> = None;
@@ -6289,7 +7402,9 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
                 if download_abort_reason.is_some() {
                     continue;
                 }
+                *args.inline_skip_reason_touched.lock().await = true;
                 let model = outcome.model;
+                has_non_retry_incomplete |= outcome.non_retry_incomplete;
                 // 该视频的所有分页的下载状态都会在此返回，需要根据这些状态确认视频层"分 P 下载"子任务的状态
                 // 在过去的实现中，此处仅仅根据 page_download_status 的最高标志位来判断，如果最高标志位是 true 则认为完成
                 // 这样会导致即使分页中有失败到 MAX_RETRY 的情况，视频层的分 P 下载状态也会被认为是 Succeeded，不够准确
@@ -6298,6 +7413,19 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
                 let separate_status: [u32; 5] = PageStatus::from(page_download_status).into();
                 for status in separate_status {
                     target_status = target_status.min(status);
+                }
+                // 记录本页未完成的子任务及原因（例如「视频失败(文件系统错误): 文件名过长…」），
+                // 让视频级错误信息能指出具体是哪一页、哪个子任务、为什么，而不是只有一个状态数字。
+                if separate_status.iter().any(|status| *status != STATUS_OK) {
+                    let detail = outcome.subtask_notes.join("；");
+                    if !detail.is_empty() {
+                        incomplete_pages.push(format!(
+                            "第{}页 {}: {}",
+                            page_pid,
+                            summarize_message(&page_name, 40),
+                            detail
+                        ));
+                    }
                 }
                 if outcome.persistence.should_persist {
                     changed_pages.push(model);
@@ -6313,6 +7441,12 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
                     );
                 }
                 split_chapters |= outcome.split_chapters;
+                if let Some(reason) = outcome.skip_reason {
+                    let mut skip_reason_guard = args.inline_skip_reason.lock().await;
+                    if skip_reason_guard.is_none() {
+                        *skip_reason_guard = Some(reason);
+                    }
+                }
             }
             Err(e) => {
                 let error_msg = e.to_string();
@@ -6430,6 +7564,16 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
         return Ok(ExecutionStatus::Cancelled);
     }
     if target_status != STATUS_OK {
+        // 仅字幕结果待重试（例如视频本来没有字幕、或 AI 字幕被登录态挡住）时，
+        // 不能按「下载失败」打 error 并推送错误通知；但仍要返回 RetryLater，
+        // 让视频级「分 P 下载」保持可重试，下一轮才会继续遍历分页补字幕。
+        if subtitle_retry_is_only_incomplete(target_status, has_non_retry_incomplete, failed_pages.is_empty()) {
+            info!(
+                "视频「{}」仅字幕子任务结果暂不完整，其余子任务已完成；后续扫描会有限次重试（状态码: {}）",
+                &args.video_model.name, target_status
+            );
+            return Ok(ExecutionStatus::RetryLater(anyhow!("仅字幕子任务待重试")));
+        }
         // 充电视频在获取详情时已经被upower字段检测并处理，这里不需要特殊的充电视频逻辑
 
         // 提供更详细的错误信息，保留原始错误上下文
@@ -6438,9 +7582,17 @@ async fn dispatch_download_page(args: DownloadPageArgs<'_>, token: CancellationT
             &args.video_model.name, target_status
         );
 
-        // 构建详细的错误信息
-        let details = if !failed_pages.is_empty() {
-            format!("失败的分页: {}", failed_pages.join("; "))
+        // 构建详细的错误信息：既包含直接失败的分页，也包含“没报错但没完成”的分页
+        //（例如子任务被当成可忽略错误、或状态卡在 0 的情况），并写明具体原因。
+        let details = if !failed_pages.is_empty() || !incomplete_pages.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            if !failed_pages.is_empty() {
+                parts.push(format!("失败的分页: {}", failed_pages.join("; ")));
+            }
+            if !incomplete_pages.is_empty() {
+                parts.push(format!("未完成的分页: {}", incomplete_pages.join("; ")));
+            }
+            parts.join("；")
         } else {
             "请检查网络连接、文件系统权限或重试下载。".to_string()
         };
@@ -6591,6 +7743,7 @@ async fn download_page(
     semaphore: &Semaphore,
     downloader: &UnifiedDownloader,
     base_path: &Path,
+    staging_root: Option<&Path>,
     chapter_episode_plan: Option<ChapterEpisodePlan>,
     filter_option: &FilterOption,
     token: CancellationToken,
@@ -6913,38 +8066,45 @@ async fn download_page(
         render_single_page_base_name_from_config(video_model, &page_model)?
     };
 
+    // 智能截断（字节级兜底）：无论命名来自模板还是内置拼接，基名的每一段都限制在
+    // MAX_BASENAME_BYTES 字节内，为 `.mp4.tmp_video`、`.zh-CN.default.ass` 等后缀
+    // 预留空间，避免超过文件系统单段 255 字节上限后，所有直链在建临时文件时
+    // 统一报 `Filename too long (os error 36)` 导致整页下载失败。
+    let base_name =
+        crate::utils::filenamify::cap_path_segments_bytes(&base_name, crate::utils::filenamify::MAX_BASENAME_BYTES);
+
     // 根据audio_only设置选择文件扩展名
     let media_ext = if audio_only { "m4a" } else { "mp4" };
 
     let (poster_path, video_path, nfo_path, danmaku_path, fanart_path, subtitle_path) = if is_single_page {
         (
-            base_path.join(format!("{}-thumb.jpg", &base_name)),
-            base_path.join(format!("{}.{}", &base_name, media_ext)),
-            base_path.join(format!("{}.nfo", &base_name)),
-            base_path.join(format!("{}.zh-CN.default.ass", &base_name)),
-            Some(base_path.join(format!("{}-fanart.jpg", &base_name))),
-            base_path.join(format!("{}.srt", &base_name)),
+            base_path.join(format!("{}-thumb.jpg", base_name)),
+            base_path.join(format!("{}.{}", base_name, media_ext)),
+            base_path.join(format!("{}.nfo", base_name)),
+            base_path.join(format!("{}.zh-CN.default.ass", base_name)),
+            Some(base_path.join(format!("{}-fanart.jpg", base_name))),
+            base_path.join(format!("{}.srt", base_name)),
         )
     } else if is_bangumi {
         // 番剧直接使用基础路径，不创建子文件夹结构
         (
-            base_path.join(format!("{}-thumb.jpg", &base_name)),
-            base_path.join(format!("{}.{}", &base_name, media_ext)),
-            base_path.join(format!("{}.nfo", &base_name)),
-            base_path.join(format!("{}.zh-CN.default.ass", &base_name)),
+            base_path.join(format!("{}-thumb.jpg", base_name)),
+            base_path.join(format!("{}.{}", base_name, media_ext)),
+            base_path.join(format!("{}.nfo", base_name)),
+            base_path.join(format!("{}.zh-CN.default.ass", base_name)),
             None,
-            base_path.join(format!("{}.srt", &base_name)),
+            base_path.join(format!("{}.srt", base_name)),
         )
     } else {
         // 非番剧的多P视频直接使用基础路径，不创建子文件夹
         (
-            base_path.join(format!("{}-thumb.jpg", &base_name)),
-            base_path.join(format!("{}.{}", &base_name, media_ext)),
-            base_path.join(format!("{}.nfo", &base_name)),
-            base_path.join(format!("{}.zh-CN.default.ass", &base_name)),
+            base_path.join(format!("{}-thumb.jpg", base_name)),
+            base_path.join(format!("{}.{}", base_name, media_ext)),
+            base_path.join(format!("{}.nfo", base_name)),
+            base_path.join(format!("{}.zh-CN.default.ass", base_name)),
             // 多P视频的每个分页都应该有自己的fanart
-            Some(base_path.join(format!("{}-fanart.jpg", &base_name))),
-            base_path.join(format!("{}.srt", &base_name)),
+            Some(base_path.join(format!("{}-fanart.jpg", base_name))),
+            base_path.join(format!("{}.srt", base_name)),
         )
     };
     let dimension = match (page_model.width, page_model.height) {
@@ -7020,34 +8180,36 @@ async fn download_page(
     let nfo_path_for_chapters = nfo_path.clone();
     let danmaku_path_for_chapters = danmaku_path.clone();
     let subtitle_path_for_chapters = subtitle_path.clone();
+    let page_model_for_sidecars = page_model.clone();
     let skip_charge_video_media_download = video_model.is_charge_video && !video_source.download_charge_videos();
     let res_1_fut = Box::pin(fetch_page_poster(
         separate_status[0],
         video_model,
-        &page_model,
+        &page_model_for_sidecars,
         downloader,
         poster_path,
         fanart_path,
         token.clone(),
     ));
-    let res_2_fut = Box::pin(fetch_page_video(
-        separate_status[1],
+    let res_2_fut = Box::pin(fetch_page_video(FetchPageVideoInput {
+        should_run: separate_status[1],
         bili_client,
         video_model,
         connection,
-        page_model.id,
+        page_id: page_model.id,
         downloader,
-        &page_info,
-        &video_path,
+        page_info: &page_info,
+        page_path: &video_path,
         audio_only,
-        video_source.download_charge_videos(),
+        download_charge_videos: video_source.download_charge_videos(),
         filter_option,
-        token.clone(),
-    ));
+        staging_root,
+        token: token.clone(),
+    }));
     let res_3_fut = Box::pin(generate_page_nfo(
         separate_status[2],
         video_model,
-        &page_model,
+        &page_model_for_sidecars,
         nfo_path,
         connection,
         if matches!(video_source, VideoSourceEnum::Collection(_))
@@ -7061,40 +8223,98 @@ async fn download_page(
         collection_page_episode_number.or(submission_page_episode_number),
     ));
     let danmaku_config = crate::config::reload_config();
-    let res_4_fut = Box::pin(fetch_page_danmaku(
-        separate_status[3],
+    let res_4_fut = Box::pin(fetch_page_danmaku(FetchPageDanmakuInput {
+        should_run: separate_status[3],
         bili_client,
         video_model,
-        &page_model,
-        connection,
-        &danmaku_config,
-        &page_info,
+        page_model: &page_model_for_sidecars,
+        _connection: connection,
+        config: &danmaku_config,
+        page_info: &page_info,
         danmaku_path,
-        token.clone(),
-    ));
-    let res_5_fut = Box::pin(fetch_page_subtitle(
-        separate_status[4],
+        token: token.clone(),
+    }));
+    let res_5_fut = Box::pin(fetch_page_subtitle(FetchPageSubtitleInput {
+        should_run: separate_status[4],
         bili_client,
         video_model,
-        &page_info,
-        &subtitle_path,
-        video_source.download_ai_subtitle(),
-        video_source.ai_subtitle_language().to_string(),
-        token.clone(),
-    ));
+        page_info: &page_info,
+        subtitle_path: &subtitle_path,
+        download_ai_subtitle: video_source.download_ai_subtitle(),
+        ai_subtitle_language: video_source.ai_subtitle_language().to_string(),
+        token: token.clone(),
+    }));
 
-    let (res_1, res_2, res_3, res_4, res_5) = tokio::join!(res_1_fut, res_2_fut, res_3_fut, res_4_fut, res_5_fut);
+    // 先执行视频下载任务：若视频因未达到最低下载标准被主动跳过，
+    // 则封面/NFO/弹幕/字幕等附属文件本轮不下载，避免为跳过视频生成多余文件。
+    let res_2 = res_2_fut.await;
+    let (
+        res_2,
+        mut page_file_size_bytes,
+        mut page_video_stream_size_bytes,
+        mut page_audio_stream_size_bytes,
+        media_skip_reason,
+    ) = match res_2 {
+        Ok(video_result) => (
+            Ok(video_result.status),
+            video_result.file_size_bytes,
+            video_result.video_stream_size_bytes,
+            video_result.audio_stream_size_bytes,
+            video_result.skip_reason,
+        ),
+        Err(err) => (Err(err), None, None, None, None),
+    };
 
-    let (res_2, mut page_file_size_bytes, mut page_video_stream_size_bytes, mut page_audio_stream_size_bytes) =
-        match res_2 {
-            Ok(video_result) => (
-                Ok(video_result.status),
-                video_result.file_size_bytes,
-                video_result.video_stream_size_bytes,
-                video_result.audio_stream_size_bytes,
-            ),
-            Err(err) => (Err(err), None, None, None),
-        };
+    // 视频未达到最低下载标准（本轮产生 skip_reason，或数据库已持久化 skip_reason
+    // 且该分页没有实际媒体文件）时，跳过并清理附属文件（封面/NFO/弹幕/字幕）。
+    let media_file_exists = fs::metadata(&video_path)
+        .await
+        .map(|metadata| metadata.is_file() && metadata.len() > 0)
+        .unwrap_or(false);
+    let skip_reason_persisted = video_model
+        .skip_reason
+        .as_deref()
+        .is_some_and(|reason| !reason.trim().is_empty());
+    let skip_sidecars = media_skip_reason.is_some()
+        || (skip_reason_persisted && !media_file_exists && matches!(res_2, Ok(ExecutionStatus::Skipped)));
+
+    let (res_1, res_3, res_4, res_5) = if skip_sidecars {
+        if let Err(err) = remove_original_page_artifacts(
+            &video_path,
+            &nfo_path_for_chapters,
+            &poster_path_for_chapters,
+            fanart_path_for_chapters.as_deref(),
+            &danmaku_path_for_chapters,
+            &subtitle_path_for_chapters,
+        )
+        .await
+        {
+            debug!("清理未达最低下载标准视频的附属文件失败: {:#}", err);
+        }
+        info!(
+            "视频「{}」第 {} 页未达到最低下载标准，已跳过封面/NFO/弹幕/字幕等附属文件",
+            &video_model.name, page_model.pid
+        );
+        // 删除本页跳过产生的空视频文件夹及空父目录（直到视频源根目录），
+        // 避免未达到最低下载标准的视频残留空文件夹。
+        if let Some(video_dir) = video_path.parent() {
+            if let Err(err) = cleanup_empty_dir_chain(video_dir, video_source.path(), "未达最低下载标准视频残留").await
+            {
+                debug!("清理未达最低下载标准视频的空文件夹失败: {:#}", err);
+            }
+        }
+        (
+            Ok(ExecutionStatus::Skipped),
+            Ok(ExecutionStatus::Skipped),
+            Ok(PageDanmakuFetchResult {
+                status: ExecutionStatus::Skipped,
+                sync_update: None,
+            }),
+            Ok(ExecutionStatus::Skipped),
+        )
+    } else {
+        tokio::join!(res_1_fut, res_3_fut, res_4_fut, res_5_fut)
+    };
     let mut chapter_total_file_size_bytes: Option<i64> = None;
     let mut split_chapters = false;
 
@@ -7150,6 +8370,10 @@ async fn download_page(
             ExecutionStatus::Cancelled => info!(
                 "处理视频「{}」第 {} 页{}因用户暂停而终止",
                 &video_model.name, page_model.pid, task_name
+            ),
+            ExecutionStatus::RetryLater(e) => info!(
+                "处理视频「{}」第 {} 页{}结果暂不完整，将在后续扫描有限次重试: {:#}",
+                &video_model.name, page_model.pid, task_name, e
             ),
             ExecutionStatus::Ignored(e) => {
                 let error_msg = e.to_string();
@@ -7256,25 +8480,25 @@ async fn download_page(
                 bail!(DownloadAbortError::rate_limited());
             }
         }
-        ExecutionStatus::ClassifiedFailed(ref classified_error) => {
-            if classified_error.error_type == crate::error::ErrorType::RiskControl {
-                bail!(download_abort_from_classified_risk_control(classified_error));
-            }
+        ExecutionStatus::ClassifiedFailed(ref classified_error)
+            if classified_error.error_type == crate::error::ErrorType::RiskControl =>
+        {
+            bail!(download_abort_from_classified_risk_control(classified_error));
         }
         _ => {}
     }
 
-    if let Some(updated_file_size_bytes) = maybe_embed_cover_into_audio(
+    if let Some(updated_file_size_bytes) = maybe_embed_cover_into_audio(EmbedCoverAudioInput {
         audio_only,
         m4a_only_mode,
         video_model,
-        &page_model,
+        page_model: &page_model,
         downloader,
-        &video_path,
-        &poster_path_for_chapters,
-        &results,
-        token.clone(),
-    )
+        media_path: &video_path,
+        poster_path: &poster_path_for_chapters,
+        results: &results,
+        token: token.clone(),
+    })
     .await
     {
         page_file_size_bytes = Some(updated_file_size_bytes);
@@ -7466,16 +8690,16 @@ async fn download_page(
         .await;
         let planned_chapters = chapter_episode_plan.as_ref().and_then(|plan| plan.chapters.clone());
         let bili_video = Video::new(bili_client, video_model.bvid.clone());
-        match split_page_chapters_after_download(
-            &bili_video,
+        match split_page_chapters_after_download(SplitChaptersInput {
+            bili_video: &bili_video,
             video_model,
-            &page_model,
-            &page_info,
-            &video_path,
-            chapter_output_naming,
+            source_page: &page_model,
+            page_info: &page_info,
+            page_path: &video_path,
+            naming: chapter_output_naming,
             planned_chapters,
-            token.clone(),
-        )
+            token: token.clone(),
+        })
         .await
         {
             Ok(Some(mut outcome)) if !outcome.files.is_empty() => {
@@ -7494,17 +8718,17 @@ async fn download_page(
                 };
                 match sidecar_result {
                     Ok(_) => {
-                        maybe_embed_cover_into_chapter_audio_outputs(
+                        maybe_embed_cover_into_chapter_audio_outputs(EmbedCoverChapterInput {
                             audio_only,
                             m4a_only_mode,
                             video_model,
-                            &page_model,
+                            page_model: &page_model,
                             downloader,
-                            &mut outcome,
-                            &poster_path_for_chapters,
-                            &video_path,
-                            token.clone(),
-                        )
+                            outcome: &mut outcome,
+                            poster_path: &poster_path_for_chapters,
+                            temp_base_media_path: &video_path,
+                            token: token.clone(),
+                        })
                         .await;
 
                         match sync_chapter_pages_after_split(connection, video_model, &page_model, &outcome).await {
@@ -7569,16 +8793,17 @@ async fn download_page(
     let final_video_path = chapter_primary_path.unwrap_or_else(|| video_path.clone());
 
     let final_video_path_str = final_video_path.to_string_lossy().to_string();
-    let final_page_path = if skip_charge_video_media_download {
-        original_page_model.path.clone()
-    } else if inaccessible_reason.is_some() {
-        original_page_model
-            .path
-            .clone()
-            .or_else(|| final_video_path.exists().then_some(final_video_path_str.clone()))
-    } else {
-        Some(final_video_path_str.clone())
-    };
+    let final_page_path =
+        if skip_charge_video_media_download || matches!(results.get(1), Some(ExecutionStatus::Skipped)) {
+            original_page_model.path.clone()
+        } else if inaccessible_reason.is_some() {
+            original_page_model
+                .path
+                .clone()
+                .or_else(|| final_video_path.exists().then_some(final_video_path_str.clone()))
+        } else {
+            Some(final_video_path_str.clone())
+        };
     if page_model.path.as_deref() != final_page_path.as_deref() {
         debug!(
             "分页路径已更新并将写入数据库: page_id={}, old={:?}, new={:?}",
@@ -7586,8 +8811,22 @@ async fn download_page(
         );
     }
 
+    // 固定最终状态值：既写入数据库，也用于汇总“本页哪些子任务没完成、为什么”。
+    let final_status: u32 = status.into();
+    let final_status_offsets: [u32; 5] = PageStatus::from(final_status).into();
+    let subtask_notes = incomplete_subtask_notes(&results, &final_status_offsets);
+    let non_retry_incomplete = final_status_offsets.iter().enumerate().any(|(index, status)| {
+        if *status == STATUS_OK {
+            return false;
+        }
+        // 字幕位处于 RetryLater（状态 1..3）属于预期中的有限次重试，不算真正未完成。
+        let subtitle_retrying =
+            index == PAGE_STATUS_SUBTITLE_INDEX && matches!(results.get(index), Some(ExecutionStatus::RetryLater(_)));
+        !subtitle_retrying
+    });
+
     let mut page_active_model: page::ActiveModel = page_model.into();
-    page_active_model.download_status = Set(status.into());
+    page_active_model.download_status = Set(final_status);
     page_active_model.path = Set(final_page_path);
     if let Some(sync_update) = danmaku_sync_update.as_ref() {
         sync_update.apply_to_active_model(&mut page_active_model);
@@ -7607,6 +8846,9 @@ async fn download_page(
         persistence,
         video_total_file_size_bytes_override: chapter_total_file_size_bytes,
         split_chapters,
+        skip_reason: media_skip_reason,
+        subtask_notes,
+        non_retry_incomplete,
     })
 }
 
@@ -7656,10 +8898,73 @@ pub async fn fetch_page_poster(
     Ok(ExecutionStatus::Succeeded)
 }
 
+/// 下载进度 RAII 清理器：作用域结束（无论成败）后异步移除首页「正在下载」进度条目。
+pub(crate) struct DownloadProgressGuard {
+    key: String,
+}
+
+impl DownloadProgressGuard {
+    pub(crate) fn new(key: String) -> Self {
+        Self { key }
+    }
+}
+
+impl Drop for DownloadProgressGuard {
+    fn drop(&mut self) {
+        let key = self.key.clone();
+        tokio::spawn(async move {
+            crate::download_progress::DOWNLOAD_PROGRESS.finish_task(&key).await;
+        });
+    }
+}
+
+struct DownloadStreamInput<'a> {
+    downloader: &'a UnifiedDownloader,
+    progress_key: &'a str,
+    progress_platform: &'a str,
+    progress_title: &'a str,
+    progress_phase: &'a str,
+    progress_file_name: &'a str,
+    urls: &'a [&'a str],
+    path: &'a Path,
+}
+
 /// 下载单个流文件并返回文件大小（使用UnifiedDownloader智能选择下载方式）
 ///
-/// 同时会把本次下载的 bytes 与耗时写入内存「入库事件」统计，用于首页展示平均下载速度。
-async fn download_stream(downloader: &UnifiedDownloader, video_id: i32, urls: &[&str], path: &Path) -> Result<u64> {
+/// 同时会把本次下载的 bytes 与耗时写入内存「入库事件」统计，用于首页展示平均下载速度；
+/// 并在首页「正在下载」进度区注册实时进度（分片下载器会持续上报字节）。
+async fn download_stream(p: DownloadStreamInput<'_>) -> Result<u64> {
+    let DownloadStreamInput {
+        downloader,
+        progress_key,
+        progress_platform,
+        progress_title,
+        progress_phase,
+        progress_file_name,
+        urls,
+        path,
+    } = p;
+    // 注册首页下载进度：幂等，每个流下载前刷新任务阶段
+    let path_str = path.display().to_string();
+    crate::download_progress::DOWNLOAD_PROGRESS
+        .begin_task(
+            progress_key,
+            progress_platform,
+            progress_title,
+            progress_phase,
+            progress_file_name,
+        )
+        .await;
+    crate::download_progress::DOWNLOAD_PROGRESS
+        .attach_stream(progress_key, &path_str, 0)
+        .await;
+    // 从进度任务键解析 video_id（格式：bilibili:{video_id}:{page_id}），
+    // 供下载完成后的「入库事件」平均速度统计使用。
+    let video_id = progress_key
+        .strip_prefix("bilibili:")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(0);
     // 直接使用UnifiedDownloader，它会智能选择aria2或原生下载器
     // aria2本身就支持多线程，原生下载器作为备选方案使用单线程
     let start = std::time::Instant::now();
@@ -7713,6 +9018,7 @@ fn get_cached_video_quality_description(quality: crate::bilibili::VideoQuality) 
         VideoQuality::Quality480p => "480P",
         VideoQuality::Quality720p => "720P",
         VideoQuality::Quality1080p => "1080P",
+        VideoQuality::QualityAiRepair => "智能修复",
         VideoQuality::Quality1080pPLUS => "1080P+",
         VideoQuality::Quality1080p60 => "1080P60",
         VideoQuality::Quality4k => "4K",
@@ -8004,6 +9310,7 @@ struct PageVideoFetchResult {
     file_size_bytes: Option<i64>,
     video_stream_size_bytes: Option<i64>,
     audio_stream_size_bytes: Option<i64>,
+    skip_reason: Option<String>,
 }
 
 fn to_db_file_size(size: u64) -> i64 {
@@ -8037,23 +9344,36 @@ fn page_cover_url_for_embedding<'a>(video_model: &'a video::Model, page_model: &
     }
 }
 
-async fn maybe_embed_cover_into_audio(
+struct EmbedCoverAudioInput<'a> {
     audio_only: bool,
     m4a_only_mode: bool,
-    video_model: &video::Model,
-    page_model: &page::Model,
-    downloader: &UnifiedDownloader,
-    media_path: &Path,
-    poster_path: &Path,
-    results: &[ExecutionStatus],
+    video_model: &'a video::Model,
+    page_model: &'a page::Model,
+    downloader: &'a UnifiedDownloader,
+    media_path: &'a Path,
+    poster_path: &'a Path,
+    results: &'a [ExecutionStatus],
     token: CancellationToken,
-) -> Option<i64> {
+}
+
+async fn maybe_embed_cover_into_audio(p: EmbedCoverAudioInput<'_>) -> Option<i64> {
+    let EmbedCoverAudioInput {
+        audio_only,
+        m4a_only_mode,
+        video_model,
+        page_model,
+        downloader,
+        media_path,
+        poster_path,
+        results,
+        token,
+    } = p;
     if !audio_only || token.is_cancelled() {
         return None;
     }
 
     let media_downloaded = matches!(results.get(1), Some(ExecutionStatus::Succeeded));
-    let cover_downloaded_or_repaired = matches!(results.get(0), Some(ExecutionStatus::Succeeded));
+    let cover_downloaded_or_repaired = matches!(results.first(), Some(ExecutionStatus::Succeeded));
     if !media_downloaded && !cover_downloaded_or_repaired {
         return None;
     }
@@ -8203,17 +9523,30 @@ async fn maybe_prepare_audio_cover_for_embedding(
     Some((temp_cover_path, true))
 }
 
-async fn maybe_embed_cover_into_chapter_audio_outputs(
+struct EmbedCoverChapterInput<'a> {
     audio_only: bool,
     m4a_only_mode: bool,
-    video_model: &video::Model,
-    page_model: &page::Model,
-    downloader: &UnifiedDownloader,
-    outcome: &mut ChapterSplitOutcome,
-    poster_path: &Path,
-    temp_base_media_path: &Path,
+    video_model: &'a video::Model,
+    page_model: &'a page::Model,
+    downloader: &'a UnifiedDownloader,
+    outcome: &'a mut ChapterSplitOutcome,
+    poster_path: &'a Path,
+    temp_base_media_path: &'a Path,
     token: CancellationToken,
-) {
+}
+
+async fn maybe_embed_cover_into_chapter_audio_outputs(p: EmbedCoverChapterInput<'_>) {
+    let EmbedCoverChapterInput {
+        audio_only,
+        m4a_only_mode,
+        video_model,
+        page_model,
+        downloader,
+        outcome,
+        poster_path,
+        temp_base_media_path,
+        token,
+    } = p;
     if !audio_only || token.is_cancelled() || outcome.files.is_empty() {
         return;
     }
@@ -8292,17 +9625,50 @@ async fn maybe_embed_cover_into_chapter_audio_outputs(
     }
 }
 
-async fn download_page_video_from_streams(
-    streams: &mut PageAnalyzer,
-    connection: &DatabaseConnection,
+struct DownloadPageStreamsInput<'a> {
+    streams: &'a mut PageAnalyzer,
+    connection: &'a DatabaseConnection,
     page_id: i32,
-    downloader: &UnifiedDownloader,
-    video_model: &video::Model,
-    page_info_for_download: &PageInfo,
-    page_path: &Path,
+    downloader: &'a UnifiedDownloader,
+    video_model: &'a video::Model,
+    page_info_for_download: &'a PageInfo,
+    page_path: &'a Path,
     audio_only: bool,
-    filter_option: &FilterOption,
-) -> Result<PageVideoFetchResult> {
+    filter_option: &'a FilterOption,
+    staging_root: Option<&'a Path>,
+}
+
+async fn download_page_video_from_streams(p: DownloadPageStreamsInput<'_>) -> Result<PageVideoFetchResult> {
+    let DownloadPageStreamsInput {
+        streams,
+        connection,
+        page_id,
+        downloader,
+        video_model,
+        page_info_for_download,
+        page_path,
+        audio_only,
+        filter_option,
+        staging_root,
+    } = p;
+    // 首页「正在下载」进度：任务键 = 视频ID:分页ID，标题/文件名用于展示
+    let progress_key = format!("bilibili:{}:{}", video_model.id, page_id);
+    let progress_title = video_model.name.clone();
+    let progress_file_name = page_path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| page_path.display().to_string());
+    // 函数返回（无论成败）后自动清理进度条目
+    let _progress_guard = DownloadProgressGuard::new(progress_key.clone());
+    crate::download_progress::DOWNLOAD_PROGRESS
+        .begin_task(
+            &progress_key,
+            "bilibili",
+            &progress_title,
+            "准备下载",
+            &progress_file_name,
+        )
+        .await;
     // 按需创建保存目录（只在实际下载时创建）
     ensure_parent_dir_for_file(page_path).await?;
 
@@ -8363,7 +9729,64 @@ async fn download_page_video_from_streams(
     let start_time = std::time::Instant::now();
 
     // 根据流类型进行不同处理
-    let best_stream_result = streams.best_stream(filter_option)?;
+    let stream_filter_option = stream_filter_for_download(filter_option, audio_only);
+    let best_stream_result = match streams.best_stream(&stream_filter_option) {
+        Ok(result) => result,
+        Err(err) => {
+            // 视频源存在，但最高可用画质仍低于设定的最低分辨率时，按“跳过/警告”处理，
+            // 不进入失败重试。
+            if !audio_only {
+                if let Some(max_quality) = streams.max_available_video_quality() {
+                    if max_quality < filter_option.video_min_quality {
+                        warn!(
+                            "视频「{}」第{}页未达到设定的最低分辨率/质量（最低 {:?}，实际最高 {:?}），跳过下载",
+                            video_model.name, page_info_for_download.page, filter_option.video_min_quality, max_quality
+                        );
+                        return Ok(PageVideoFetchResult {
+                            status: ExecutionStatus::Skipped,
+                            file_size_bytes: None,
+                            video_stream_size_bytes: None,
+                            audio_stream_size_bytes: None,
+                            skip_reason: Some(format!(
+                                "未达到设定的最低分辨率（最低 {:?}，实际最高 {:?}），已跳过下载",
+                                filter_option.video_min_quality, max_quality
+                            )),
+                        });
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+    // 即使 best_stream 成功，也可能选中低于最低质量的混合流/旧格式流；
+    // 这里按实际选中的视频流质量判断，避免下载低清文件。
+    if !audio_only {
+        let actual_quality = match &best_stream_result {
+            BestStream::VideoAudio { video, .. } => match video {
+                VideoStream::DashVideo { quality, .. } => Some(*quality),
+                _ => None,
+            },
+            BestStream::Mixed(_) => streams.max_available_video_quality(),
+        };
+        if let Some(actual_quality) = actual_quality {
+            if actual_quality < filter_option.video_min_quality {
+                warn!(
+                    "视频「{}」第{}页未达到设定的最低分辨率/质量（最低 {:?}，实际 {:?}），跳过下载",
+                    video_model.name, page_info_for_download.page, filter_option.video_min_quality, actual_quality
+                );
+                return Ok(PageVideoFetchResult {
+                    status: ExecutionStatus::Skipped,
+                    file_size_bytes: None,
+                    video_stream_size_bytes: None,
+                    audio_stream_size_bytes: None,
+                    skip_reason: Some(format!(
+                        "未达到设定的最低分辨率（最低 {:?}，实际 {:?}），已跳过下载",
+                        filter_option.video_min_quality, actual_quality
+                    )),
+                });
+            }
+        }
+    }
     if let Err(e) = save_download_play_stream_cache(connection, page_id, &best_stream_result).await {
         debug!("写入下载播放缓存失败（不影响下载）: page_id={}, error={}", page_id, e);
     }
@@ -8414,6 +9837,22 @@ async fn download_page_video_from_streams(
     debug!("=== 流选择结束 ===");
 
     // 音频模式：只下载音频流
+    // 启用了下载暂存目录（含自动模式）时，中间文件先写进暂存目录，校验通过后再移动到最终路径
+    let work_page_path = match staging_work_path(page_path, staging_root) {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| format!("创建下载暂存目录失败: {}", parent.display()))?;
+            }
+            path
+        }
+        None => page_path.to_path_buf(),
+    };
+    // 旧版本把下载临时文件直接留在媒体目录里，开启暂存目录后先搬到暂存工作路径，
+    // 这样之前下到一半的分片可以继续续传，不用从 0 重下。
+    migrate_legacy_download_temp_files(page_path, &work_page_path).await;
+
     let (total_bytes, video_stream_size_bytes, audio_stream_size_bytes) = if audio_only {
         debug!("音频模式：仅下载音频流，输出 M4A 格式");
         match best_stream_result {
@@ -8421,7 +9860,17 @@ async fn download_page_video_from_streams(
                 // 混合流无法提取纯音频，警告并使用混合流
                 warn!("混合流不支持纯音频提取，将下载完整内容");
                 let urls = mix_stream.urls();
-                let downloaded_size = download_stream(downloader, video_model.id, &urls, page_path).await?;
+                let downloaded_size = download_stream(DownloadStreamInput {
+                    downloader,
+                    progress_key: &progress_key,
+                    progress_platform: "bilibili",
+                    progress_title: &progress_title,
+                    progress_phase: "下载中",
+                    progress_file_name: &progress_file_name,
+                    urls: &urls,
+                    path: &work_page_path,
+                })
+                .await?;
                 (downloaded_size, None, Some(to_db_file_size(downloaded_size)))
             }
             BestStream::VideoAudio {
@@ -8430,7 +9879,17 @@ async fn download_page_video_from_streams(
             } => {
                 // 直接下载音频流
                 let audio_urls = audio_stream.urls();
-                let downloaded_size = download_stream(downloader, video_model.id, &audio_urls, page_path).await?;
+                let downloaded_size = download_stream(DownloadStreamInput {
+                    downloader,
+                    progress_key: &progress_key,
+                    progress_platform: "bilibili",
+                    progress_title: &progress_title,
+                    progress_phase: "下载音频流",
+                    progress_file_name: &progress_file_name,
+                    urls: &audio_urls,
+                    path: &work_page_path,
+                })
+                .await?;
                 (downloaded_size, None, Some(to_db_file_size(downloaded_size)))
             }
             BestStream::VideoAudio {
@@ -8440,7 +9899,19 @@ async fn download_page_video_from_streams(
                 // 没有独立音频流，警告并使用视频流（可能包含音频）
                 warn!("未找到独立音频流，将下载视频流");
                 let urls = video_stream.urls();
-                let downloaded_size = download_stream(downloader, video_model.id, &urls, page_path).await?;
+                let downloaded_size = download_stream(DownloadStreamInput {
+                    downloader,
+                    progress_key: &progress_key,
+                    progress_platform: "bilibili",
+                    progress_title: &progress_title,
+                    progress_phase: "下载中",
+                    progress_file_name: &progress_file_name,
+                    urls: &urls,
+                    path: &work_page_path,
+                })
+                .await?;
+                // 单流下载完成即最终文件，清理可能遗留的断点续传状态
+                let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&work_page_path)).await;
                 (downloaded_size, Some(to_db_file_size(downloaded_size)), None)
             }
         }
@@ -8451,13 +9922,28 @@ async fn download_page_video_from_streams(
                 match mix_stream {
                     // 老视频可能只返回 FLV 混合流；直接保存为 .mp4 会导致网页端无法播放
                     crate::bilibili::Stream::Flv(_) => {
-                        let tmp_mix_path = page_path.with_extension("tmp_flv");
+                        let tmp_mix_path = work_page_path.with_extension("tmp_flv");
                         let urls = mix_stream.urls();
-                        let downloaded_size = download_stream(downloader, video_model.id, &urls, &tmp_mix_path).await?;
-                        let final_size = match crate::downloader::remux_with_ffmpeg(&tmp_mix_path, page_path).await {
+                        let downloaded_size = download_stream(DownloadStreamInput {
+                            downloader,
+                            progress_key: &progress_key,
+                            progress_platform: "bilibili",
+                            progress_title: &progress_title,
+                            progress_phase: "下载中",
+                            progress_file_name: &progress_file_name,
+                            urls: &urls,
+                            path: &tmp_mix_path,
+                        })
+                        .await?;
+                        crate::download_progress::DOWNLOAD_PROGRESS
+                            .set_phase(&progress_key, "转封装中")
+                            .await;
+                        let final_size = match crate::downloader::remux_with_ffmpeg(&tmp_mix_path, &work_page_path)
+                            .await
+                        {
                             Ok(()) => {
                                 let _ = fs::remove_file(&tmp_mix_path).await;
-                                tokio::fs::metadata(page_path)
+                                tokio::fs::metadata(&work_page_path)
                                     .await
                                     .map(|metadata| metadata.len())
                                     .unwrap_or(downloaded_size)
@@ -8467,8 +9953,8 @@ async fn download_page_video_from_streams(
                                     "FLV 转封装失败，将保留原始文件（网页端可能无法播放，请检查 ffmpeg 是否可用）: {:#}",
                                     e
                                 );
-                                let _ = fs::remove_file(page_path).await;
-                                fs::rename(&tmp_mix_path, page_path).await?;
+                                let _ = fs::remove_file(&work_page_path).await;
+                                fs::rename(&tmp_mix_path, &work_page_path).await?;
                                 downloaded_size
                             }
                         };
@@ -8477,7 +9963,17 @@ async fn download_page_video_from_streams(
                     }
                     _ => {
                         let urls = mix_stream.urls();
-                        let downloaded_size = download_stream(downloader, video_model.id, &urls, page_path).await?;
+                        let downloaded_size = download_stream(DownloadStreamInput {
+                            downloader,
+                            progress_key: &progress_key,
+                            progress_platform: "bilibili",
+                            progress_title: &progress_title,
+                            progress_phase: "下载中",
+                            progress_file_name: &progress_file_name,
+                            urls: &urls,
+                            path: &work_page_path,
+                        })
+                        .await?;
                         (downloaded_size, Some(to_db_file_size(downloaded_size)), None)
                     }
                 }
@@ -8487,7 +9983,17 @@ async fn download_page_video_from_streams(
                 audio: None,
             } => {
                 let urls = video_stream.urls();
-                let downloaded_size = download_stream(downloader, video_model.id, &urls, page_path).await?;
+                let downloaded_size = download_stream(DownloadStreamInput {
+                    downloader,
+                    progress_key: &progress_key,
+                    progress_platform: "bilibili",
+                    progress_title: &progress_title,
+                    progress_phase: "下载中",
+                    progress_file_name: &progress_file_name,
+                    urls: &urls,
+                    path: &work_page_path,
+                })
+                .await?;
                 (downloaded_size, Some(to_db_file_size(downloaded_size)), None)
             }
             BestStream::VideoAudio {
@@ -8495,57 +10001,77 @@ async fn download_page_video_from_streams(
                 audio: Some(audio_stream),
             } => {
                 let (tmp_video_path, tmp_audio_path) = (
-                    page_path.with_extension("tmp_video"),
-                    page_path.with_extension("tmp_audio"),
+                    work_page_path.with_extension("tmp_video"),
+                    work_page_path.with_extension("tmp_audio"),
                 );
 
                 let video_urls = video_stream.urls();
-                let video_size = download_stream(downloader, video_model.id, &video_urls, &tmp_video_path)
-                    .await
-                    .map_err(|e| {
-                        // 使用错误分类器进行统一处理
-                        let classified_error = crate::error::ErrorClassifier::classify_error(&e);
-                        match classified_error.error_type {
-                            crate::error::ErrorType::UserCancelled => {
-                                info!("视频流下载因用户暂停而终止");
-                            }
-                            _ if crate::downloader::should_refresh_playurl_after_download_error(&e) => {
-                                debug!("视频流下载失败，交由上层刷新播放地址后重试: {:#}", e);
-                            }
-                            _ => {
-                                error!("视频流下载失败: {:#}", e);
-                            }
+                let video_size = download_stream(DownloadStreamInput {
+                    downloader,
+                    progress_key: &progress_key,
+                    progress_platform: "bilibili",
+                    progress_title: &progress_title,
+                    progress_phase: "下载视频流",
+                    progress_file_name: &progress_file_name,
+                    urls: &video_urls,
+                    path: &tmp_video_path,
+                })
+                .await
+                .map_err(|e| {
+                    // 使用错误分类器进行统一处理
+                    let classified_error = crate::error::ErrorClassifier::classify_error(&e);
+                    match classified_error.error_type {
+                        crate::error::ErrorType::UserCancelled => {
+                            info!("视频流下载因用户暂停而终止");
                         }
-                        e
-                    })?;
+                        _ if crate::downloader::should_refresh_playurl_after_download_error(&e) => {
+                            debug!("视频流下载失败，交由上层刷新播放地址后重试: {:#}", e);
+                        }
+                        _ => {
+                            error!("视频流下载失败: {:#}", e);
+                        }
+                    }
+                    e
+                })?;
 
                 let audio_urls = audio_stream.urls();
-                let audio_size = download_stream(downloader, video_model.id, &audio_urls, &tmp_audio_path)
-                    .await
-                    .map_err(|e| {
-                        // 使用错误分类器进行统一处理
-                        let classified_error = crate::error::ErrorClassifier::classify_error(&e);
-                        match classified_error.error_type {
-                            crate::error::ErrorType::UserCancelled => {
-                                info!("音频流下载因用户暂停而终止");
-                            }
-                            _ if crate::downloader::should_refresh_playurl_after_download_error(&e) => {
-                                debug!("音频流下载失败，交由上层刷新播放地址后重试: {:#}", e);
-                            }
-                            _ => {
-                                error!("音频流下载失败: {:#}", e);
-                            }
+                let audio_size = download_stream(DownloadStreamInput {
+                    downloader,
+                    progress_key: &progress_key,
+                    progress_platform: "bilibili",
+                    progress_title: &progress_title,
+                    progress_phase: "下载音频流",
+                    progress_file_name: &progress_file_name,
+                    urls: &audio_urls,
+                    path: &tmp_audio_path,
+                })
+                .await
+                .map_err(|e| {
+                    // 使用错误分类器进行统一处理
+                    let classified_error = crate::error::ErrorClassifier::classify_error(&e);
+                    match classified_error.error_type {
+                        crate::error::ErrorType::UserCancelled => {
+                            info!("音频流下载因用户暂停而终止");
                         }
-                        // 异步删除临时视频文件
-                        let video_path_clone = tmp_video_path.clone();
-                        tokio::spawn(async move {
-                            let _ = fs::remove_file(&video_path_clone).await;
-                        });
-                        e
-                    })?;
+                        _ if crate::downloader::should_refresh_playurl_after_download_error(&e) => {
+                            debug!("音频流下载失败，交由上层刷新播放地址后重试: {:#}", e);
+                        }
+                        _ => {
+                            error!("音频流下载失败: {:#}", e);
+                        }
+                    }
+                    // 保留已下载完成的视频临时文件：重试时走断点续传复用。
+                    // 之前用 tokio::spawn 异步删除会与重试下载产生竞态，误删新文件。
+                    e
+                })?;
 
                 // 增强的音视频合并，带损坏文件检测和重试机制
-                let res = downloader.merge(&tmp_video_path, &tmp_audio_path, page_path).await;
+                crate::download_progress::DOWNLOAD_PROGRESS
+                    .set_phase(&progress_key, "合并中")
+                    .await;
+                let res = downloader
+                    .merge(&tmp_video_path, &tmp_audio_path, &work_page_path)
+                    .await;
 
                 // 合并失败时的智能处理
                 if let Err(e) = res {
@@ -8559,9 +10085,11 @@ async fn download_page_video_from_streams(
                     {
                         warn!("检测到文件损坏，清理临时文件并标记为重试: {}", error_msg);
 
-                        // 立即清理损坏的临时文件
+                        // 立即清理损坏的临时文件与断点续传状态
                         let _ = fs::remove_file(&tmp_video_path).await;
                         let _ = fs::remove_file(&tmp_audio_path).await;
+                        let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&tmp_video_path)).await;
+                        let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&tmp_audio_path)).await;
 
                         // 返回特殊错误，让上层重试下载
                         return Err(anyhow::anyhow!(
@@ -8569,19 +10097,23 @@ async fn download_page_video_from_streams(
                             error_msg
                         ));
                     } else {
-                        // 其他类型的合并错误，清理临时文件后直接返回
+                        // 其他类型的合并错误，清理临时文件与断点续传状态后直接返回
                         let _ = fs::remove_file(&tmp_video_path).await;
                         let _ = fs::remove_file(&tmp_audio_path).await;
+                        let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&tmp_video_path)).await;
+                        let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&tmp_audio_path)).await;
                         return Err(e);
                     }
                 }
 
-                // 合并成功，清理临时文件
-                let _ = fs::remove_file(tmp_video_path).await;
-                let _ = fs::remove_file(tmp_audio_path).await;
+                // 合并成功，清理临时文件与断点续传状态
+                let _ = fs::remove_file(&tmp_video_path).await;
+                let _ = fs::remove_file(&tmp_audio_path).await;
+                let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&tmp_video_path)).await;
+                let _ = remove_file_if_exists(&crate::downloader::resume_sidecar_path(&tmp_audio_path)).await;
 
                 // 获取合并后文件大小，如果失败则使用视频和音频大小之和
-                let final_size = tokio::fs::metadata(page_path)
+                let final_size = tokio::fs::metadata(&work_page_path)
                     .await
                     .map(|metadata| metadata.len())
                     .unwrap_or(video_size + audio_size);
@@ -8594,6 +10126,9 @@ async fn download_page_video_from_streams(
             }
         }
     };
+
+    // 大小校验已通过，把暂存文件搬到最终路径；未配置暂存目录时两者相同，函数会直接返回
+    move_staged_file(&work_page_path, page_path).await?;
 
     // 计算并记录下载速度
     let elapsed = start_time.elapsed();
@@ -8625,29 +10160,500 @@ async fn download_page_video_from_streams(
         file_size_bytes: Some(to_db_file_size(total_bytes)),
         video_stream_size_bytes,
         audio_stream_size_bytes,
+        skip_reason: None,
     })
 }
 
-async fn fetch_page_video(
+// ---------------------------------------------------------------------------
+// 下载暂存目录
+//
+// 设置 `download_staging_dir` 后，下载中的中间文件（`.tmp_video` / `.tmp_audio` /
+// `.resume`）先落在该目录，合并与大小校验都通过后再一次性移动到最终路径，媒体库目录
+// 里就不会再出现半成品文件。留空时暂存路径等于最终路径，行为与旧版本完全一致。
+// ---------------------------------------------------------------------------
+
+/// 自动模式下使用的暂存目录名：放在视频源目录的上一级，避免中间文件污染媒体库。
+pub(crate) const AUTO_STAGING_DIR_NAME: &str = ".bili-sync-staging";
+
+/// 解析本轮下载要用的下载暂存根目录。
+///
+/// - 显式配置了绝对路径：直接使用；
+/// - 没配置（自动模式）：放到视频源目录的上一级，同一父目录下的多个源共用同一个暂存区；
+/// - 拿不到视频源目录：退到媒体目录下的隐藏目录。
+pub(crate) fn resolve_download_staging_root(
+    configured: Option<&Path>,
+    source_root: Option<&Path>,
+    fallback_media_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(configured) = configured {
+        if configured.is_absolute() {
+            return Some(configured.to_path_buf());
+        }
+        return None;
+    }
+    if let Some(source_root) = source_root {
+        let parent = source_root.parent().unwrap_or(source_root);
+        return Some(parent.join(AUTO_STAGING_DIR_NAME));
+    }
+    Some(fallback_media_dir.join(AUTO_STAGING_DIR_NAME))
+}
+
+/// 准备本轮下载要用的暂存根目录并确保它可用。
+///
+/// 自动模式下优先在视频源目录的上一级创建；父目录不可写时退回视频源目录内部；
+/// 仍失败则退回「不使用暂存目录」（与旧版本行为一致）。自动创建成功的根会记进配置，
+/// 供启动统计与「清理暂存残留」接口覆盖。
+pub(crate) async fn prepare_download_staging_root(
+    config: &crate::config::Config,
+    source_root: Option<&Path>,
+    fallback_media_dir: &Path,
+    db: Option<&DatabaseConnection>,
+) -> Option<PathBuf> {
+    let auto_mode = config.download_staging_dir.is_none();
+    let resolved =
+        resolve_download_staging_root(config.download_staging_dir.as_deref(), source_root, fallback_media_dir)?;
+    if !resolved.is_absolute() {
+        warn!(
+            "下载暂存目录 {} 不是绝对路径，已忽略并退回媒体目录（自动模式下请检查视频源路径配置）",
+            resolved.display()
+        );
+        return None;
+    }
+    match fs::create_dir_all(&resolved).await {
+        Ok(()) => {
+            if auto_mode {
+                persist_download_staging_auto_dir(config, &resolved, db).await;
+            }
+            Some(resolved)
+        }
+        Err(error) if auto_mode => {
+            warn!(
+                "自动下载暂存目录 {} 无法创建（{:#}），尝试改用视频源目录内部的暂存目录",
+                resolved.display(),
+                error
+            );
+            if let Some(fallback) = source_root.map(|root| root.join(AUTO_STAGING_DIR_NAME)) {
+                if fs::create_dir_all(&fallback).await.is_ok() {
+                    persist_download_staging_auto_dir(config, &fallback, db).await;
+                    return Some(fallback);
+                }
+            }
+            warn!("下载暂存目录不可用，本次下载回退为与旧版本一致（中间文件写在媒体目录旁）");
+            None
+        }
+        Err(error) => {
+            warn!(
+                "下载暂存目录 {} 无法创建（{:#}），本次下载回退为与旧版本一致（中间文件写在媒体目录旁）",
+                resolved.display(),
+                error
+            );
+            None
+        }
+    }
+}
+
+/// 把自动派生的暂存目录记进配置，供启动统计与清理接口覆盖。
+async fn persist_download_staging_auto_dir(
+    config: &crate::config::Config,
+    dir: &Path,
+    db: Option<&DatabaseConnection>,
+) {
+    let Some(db) = db else {
+        return;
+    };
+    if config.download_staging_auto_dirs.iter().any(|existing| existing == dir) {
+        return;
+    }
+    let mut auto_dirs = config.download_staging_auto_dirs.clone();
+    crate::config::remember_download_staging_auto_dir(&mut auto_dirs, dir.to_path_buf());
+    let manager = crate::config::ConfigManager::new(db.clone());
+    match serde_json::to_value(&auto_dirs) {
+        Ok(value) => match manager.update_config_item("download_staging_auto_dirs", value).await {
+            Ok(()) => {
+                if let Err(error) = crate::config::reload_config_bundle().await {
+                    warn!("记录自动下载暂存目录后重新加载配置失败: {:#}", error);
+                }
+            }
+            Err(error) => warn!("记录自动下载暂存目录失败: {:#}", error),
+        },
+        Err(error) => warn!("序列化自动下载暂存目录失败: {:#}", error),
+    }
+}
+
+/// 计算最终文件对应的暂存工作路径：同一最终路径永远派生出同一个暂存位置，
+/// 这样进程崩溃重启后仍能通过 `.resume` 续传。
+pub(crate) fn staging_work_path(final_path: &Path, staging_root: Option<&Path>) -> Option<PathBuf> {
+    let staging_root = staging_root?;
+    // 兜底：配置加载与接口校验都会拦住相对路径，这里再挡一次，避免按进程工作目录写文件。
+    if !staging_root.is_absolute() {
+        warn!(
+            "下载暂存目录不是绝对路径，已忽略并退回媒体目录: {}",
+            staging_root.display()
+        );
+        return None;
+    }
+    let file_name = final_path.file_name()?;
+    Some(staging_root.join(staging_work_dir_name(final_path)).join(file_name))
+}
+
+/// 用 FNV-1a 64 位哈希把最终路径映射成稳定的暂存子目录名（不引入额外依赖）。
+pub(crate) fn staging_work_dir_name(final_path: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in final_path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 判断 rename 失败是否需要退化为「先拷贝再删除」：只有跨设备（不同文件系统）
+/// 才需要，unix 是 EXDEV(18)，windows 是 ERROR_NOT_SAME_DEVICE(17)，其它错误必须上抛，
+/// 让任务失败重试并保留暂存文件。
+pub(crate) fn staged_move_requires_copy(error_code: Option<i32>) -> bool {
+    matches!(error_code, Some(18) | Some(17))
+}
+
+/// 把暂存文件搬到最终路径。
+///
+/// 同设备优先 `rename`（原子、秒级）；跨设备才退化为 copy + sync + rename + 删源。
+/// 其它错误直接上抛：调用方按任务失败处理并保留暂存文件，下次重试继续复用。
+pub(crate) async fn move_staged_file(from: &Path, to: &Path) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("创建目标目录失败: {}", parent.display()))?;
+    }
+    match fs::rename(from, to).await {
+        Ok(()) => {
+            info!("已将暂存文件移动到目标目录: {} -> {}", from.display(), to.display());
+        }
+        Err(rename_error) if staged_move_requires_copy(rename_error.raw_os_error()) => {
+            info!(
+                "暂存目录与目标目录不在同一设备，改为拷贝后删除: {} -> {}",
+                from.display(),
+                to.display()
+            );
+            copy_staged_file(from, to).await?;
+            if let Err(remove_error) = fs::remove_file(from).await {
+                warn!(
+                    "删除暂存文件失败（已保留，不影响使用）: {}: {}",
+                    from.display(),
+                    remove_error
+                );
+            }
+            info!("已将暂存文件拷贝到目标目录: {} -> {}", from.display(), to.display());
+        }
+        Err(rename_error) => {
+            return Err(rename_error)
+                .with_context(|| format!("移动暂存文件失败: {} -> {}", from.display(), to.display()));
+        }
+    }
+    remove_empty_staging_dir(from).await;
+    Ok(())
+}
+
+/// 跨设备拷贝：先写 `.part`，sync 落盘后再改名成最终文件，尽量避免目标路径出现半成品。
+async fn copy_staged_file(from: &Path, to: &Path) -> Result<()> {
+    let mut part_path = to.as_os_str().to_os_string();
+    part_path.push(".part");
+    let part_path = PathBuf::from(part_path);
+    fs::copy(from, &part_path)
+        .await
+        .with_context(|| format!("拷贝暂存文件失败: {} -> {}", from.display(), part_path.display()))?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&part_path)
+        .await
+        .with_context(|| format!("打开拷贝中的文件失败: {}", part_path.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("同步拷贝文件失败: {}", part_path.display()))?;
+    fs::rename(&part_path, to)
+        .await
+        .with_context(|| format!("重命名拷贝文件失败: {} -> {}", part_path.display(), to.display()))?;
+    Ok(())
+}
+
+/// 迁移成功后清理空的暂存子目录（暂存根目录本身保留）。
+async fn remove_empty_staging_dir(from: &Path) {
+    let Some(parent) = from.parent() else {
+        return;
+    };
+    if let Err(e) = fs::remove_dir(parent).await {
+        if e.kind() != ErrorKind::NotFound {
+            debug!("清理暂存子目录失败（忽略）: {}: {}", parent.display(), e);
+        }
+    }
+}
+
+/// 把整个暂存目录搬到最终位置：同设备 `rename`；跨设备或目标目录已存在时逐文件搬运
+/// （先拷贝并 `sync_all`，再删源），保证媒体目录里不会出现半成品。失败时保留暂存内容。
+pub(crate) async fn move_staged_dir(from: &Path, to: &Path) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    if !tokio::fs::try_exists(from).await.unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("创建目标目录失败: {}", parent.display()))?;
+    }
+    match fs::rename(from, to).await {
+        Ok(()) => {
+            info!("已将暂存目录移动到目标位置: {} -> {}", from.display(), to.display());
+            return Ok(());
+        }
+        Err(rename_error) if staged_move_requires_copy(rename_error.raw_os_error()) => {
+            info!(
+                "暂存目录与目标目录不在同一设备，改为逐文件拷贝后删除: {} -> {}",
+                from.display(),
+                to.display()
+            );
+        }
+        Err(rename_error) => {
+            if !tokio::fs::try_exists(to).await.unwrap_or(false) {
+                return Err(rename_error)
+                    .with_context(|| format!("移动暂存目录失败: {} -> {}", from.display(), to.display()));
+            }
+            info!("目标目录已存在，改为逐文件合并: {} -> {}", from.display(), to.display());
+        }
+    }
+    let mut pending = vec![from.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = fs::read_dir(&dir)
+            .await
+            .with_context(|| format!("读取暂存目录失败: {}", dir.display()))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .with_context(|| format!("遍历暂存目录失败: {}", dir.display()))?
+        {
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(from) else {
+                continue;
+            };
+            let target = to.join(relative);
+            let is_dir = entry.file_type().await.map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                fs::create_dir_all(&target)
+                    .await
+                    .with_context(|| format!("创建目标目录失败: {}", target.display()))?;
+                pending.push(path);
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| format!("创建目标目录失败: {}", parent.display()))?;
+            }
+            if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                let _ = fs::remove_file(&target).await;
+            }
+            move_staged_file(&path, &target).await?;
+        }
+    }
+    if let Err(error) = fs::remove_dir_all(from).await {
+        warn!("清理已搬空的暂存目录失败（已保留）: {}: {}", from.display(), error);
+    }
+    info!("已将暂存目录合并到目标位置: {} -> {}", from.display(), to.display());
+    Ok(())
+}
+
+/// 开启暂存目录后，把旧版本留在媒体目录里的下载临时文件连同 `.resume` 搬到暂存工作路径，
+/// 让之前下到一半的分片可以继续复用。只搬「暂存工作文件不存在」的情况，绝不覆盖暂存文件。
+pub(crate) async fn migrate_legacy_download_temp_files(final_path: &Path, work_path: &Path) {
+    if final_path == work_path {
+        return;
+    }
+    for extension in ["tmp_video", "tmp_audio"] {
+        migrate_legacy_temp_file(
+            &final_path.with_extension(extension),
+            &work_path.with_extension(extension),
+        )
+        .await;
+    }
+}
+
+/// 把单个旧临时文件（连同同名 `.resume`）搬到暂存路径：rename 优先，跨设备退化 copy + 删源。
+/// 任何失败只打 warn 并保持原状，不影响本次下载。
+pub(crate) async fn migrate_legacy_temp_file(legacy: &Path, target: &Path) {
+    if legacy == target
+        || !tokio::fs::try_exists(legacy).await.unwrap_or(false)
+        || tokio::fs::try_exists(target).await.unwrap_or(false)
+    {
+        return;
+    }
+    if let Some(parent) = target.parent() {
+        if let Err(error) = fs::create_dir_all(parent).await {
+            warn!(
+                "创建下载暂存目录失败，旧临时文件保持原状: {}: {}",
+                parent.display(),
+                error
+            );
+            return;
+        }
+    }
+    let legacy_resume = crate::downloader::resume_sidecar_path(legacy);
+    let target_resume = crate::downloader::resume_sidecar_path(target);
+    let moved: Result<bool> = match fs::rename(legacy, target).await {
+        Ok(()) => Ok(false),
+        Err(rename_error) if staged_move_requires_copy(rename_error.raw_os_error()) => fs::copy(legacy, target)
+            .await
+            .map(|_| true)
+            .with_context(|| format!("拷贝旧临时文件失败: {} -> {}", legacy.display(), target.display())),
+        Err(rename_error) => Err(rename_error)
+            .with_context(|| format!("迁移旧临时文件失败: {} -> {}", legacy.display(), target.display())),
+    };
+    match moved {
+        Ok(copied) => {
+            if copied {
+                let _ = fs::remove_file(legacy).await;
+            }
+            if tokio::fs::try_exists(&legacy_resume).await.unwrap_or(false) {
+                match fs::rename(&legacy_resume, &target_resume).await {
+                    Ok(()) => {}
+                    Err(_) => {
+                        if fs::copy(&legacy_resume, &target_resume).await.is_ok() {
+                            let _ = fs::remove_file(&legacy_resume).await;
+                        } else {
+                            warn!(
+                                "迁移旧断点记录失败（下次会重新下载该分片）: {}",
+                                legacy_resume.display()
+                            );
+                        }
+                    }
+                }
+            }
+            info!(
+                "已将旧临时文件迁移到下载暂存目录: {} -> {}",
+                legacy.display(),
+                target.display()
+            );
+        }
+        Err(error) => warn!("{error:#}；旧临时文件保持原状"),
+    }
+}
+
+/// 启动时统计下载暂存目录（含切换前的历史暂存目录）的残留文件，只记录日志不删除。
+///
+/// 当前暂存目录的残留用于断点续传，历史暂存目录的残留只提示可在设置页清理。
+/// 调用点在 `#[cfg(not(test))]` 的启动流程里，测试构建下没有调用者，因此显式放行 dead_code。
+#[allow(dead_code)]
+pub(crate) async fn log_download_staging_residue(config: &crate::config::Config) {
+    if let Some(root) = config.download_staging_dir.as_deref() {
+        log_single_staging_root_residue(root, false).await;
+    }
+    let mut seen: Vec<&Path> = Vec::new();
+    for root in config
+        .download_staging_previous_dirs
+        .iter()
+        .chain(config.download_staging_auto_dirs.iter())
+    {
+        if config.download_staging_dir.as_deref() == Some(root.as_path()) || seen.contains(&root.as_path()) {
+            continue;
+        }
+        seen.push(root.as_path());
+        log_single_staging_root_residue(root, true).await;
+    }
+}
+
+/// 统计单个暂存根目录下的残留文件数量与字节数并打日志。
+#[allow(dead_code)]
+async fn log_single_staging_root_residue(root: &Path, historical: bool) {
+    if !root.is_absolute() {
+        return;
+    }
+    let (mut file_count, mut total_size) = (0usize, 0u64);
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(mut entries) = fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Ok(metadata) = entry.metadata().await else {
+                continue;
+            };
+            if metadata.is_dir() {
+                dirs.push(entry.path());
+            } else if metadata.is_file() {
+                file_count += 1;
+                total_size += metadata.len();
+            }
+        }
+    }
+    if historical {
+        if file_count > 0 {
+            info!(
+                "历史下载暂存目录 {} 中有 {} 个残留文件，共 {:.2} MB；可在设置页点「清理暂存残留」清掉旧目录里的残留",
+                root.display(),
+                file_count,
+                total_size as f64 / 1_048_576.0
+            );
+        }
+    } else if file_count > 1 || total_size > 100 * 1024 * 1024 {
+        info!(
+            "下载暂存目录 {} 中有 {} 个残留文件，共 {:.2} MB；这些文件用于断点续传，确认没有下载任务时可手动清理",
+            root.display(),
+            file_count,
+            total_size as f64 / 1_048_576.0
+        );
+    }
+}
+
+/// 纯音频下载只使用视频流作为音频载体，不能套用视频源的“最低分辨率”。
+/// 否则只有 360P/480P 的 MV 会因为最低 720P 设置而连音频一起失败。
+fn stream_filter_for_download(filter_option: &FilterOption, audio_only: bool) -> FilterOption {
+    let mut effective = filter_option.clone();
+    if audio_only {
+        effective.video_min_quality = crate::bilibili::VideoQuality::Quality360p;
+    }
+    effective
+}
+
+struct FetchPageVideoInput<'a> {
     should_run: bool,
-    bili_client: &BiliClient,
-    video_model: &video::Model,
-    connection: &DatabaseConnection,
+    bili_client: &'a BiliClient,
+    video_model: &'a video::Model,
+    connection: &'a DatabaseConnection,
     page_id: i32,
-    downloader: &UnifiedDownloader,
-    page_info: &PageInfo,
-    page_path: &Path,
+    downloader: &'a UnifiedDownloader,
+    page_info: &'a PageInfo,
+    page_path: &'a Path,
     audio_only: bool,
     download_charge_videos: bool,
-    filter_option: &FilterOption,
+    filter_option: &'a FilterOption,
+    staging_root: Option<&'a Path>,
     token: CancellationToken,
-) -> Result<PageVideoFetchResult> {
+}
+
+async fn fetch_page_video(p: FetchPageVideoInput<'_>) -> Result<PageVideoFetchResult> {
+    let FetchPageVideoInput {
+        should_run,
+        bili_client,
+        video_model,
+        connection,
+        page_id,
+        downloader,
+        page_info,
+        page_path,
+        audio_only,
+        download_charge_videos,
+        filter_option,
+        staging_root,
+        token,
+    } = p;
     if !should_run {
         return Ok(PageVideoFetchResult {
             status: ExecutionStatus::Skipped,
             file_size_bytes: None,
             video_stream_size_bytes: None,
             audio_stream_size_bytes: None,
+            skip_reason: None,
         });
     }
 
@@ -8664,6 +10670,7 @@ async fn fetch_page_video(
             file_size_bytes: None,
             video_stream_size_bytes: None,
             audio_stream_size_bytes: None,
+            skip_reason: None,
         });
     }
 
@@ -8678,6 +10685,7 @@ async fn fetch_page_video(
             file_size_bytes: placeholder_size,
             video_stream_size_bytes: None,
             audio_stream_size_bytes: placeholder_size,
+            skip_reason: None,
         });
     }
 
@@ -8704,12 +10712,17 @@ async fn fetch_page_video(
                 _ = token.cancelled() => return Err(anyhow!("Download cancelled")),
                 res = async {
                     // 检查是否为番剧视频
-                    if video_model.source_type == Some(1) && video_model.ep_id.is_some() {
+                    if let (Some(1), Some(ep_id)) = (video_model.source_type, video_model.ep_id.as_ref()) {
                         // 番剧视频使用番剧专用API的回退机制
-                        let ep_id = video_model.ep_id.as_ref().unwrap();
                         debug!("使用带质量回退的番剧API获取播放地址: ep_id={}", ep_id);
                         bili_video
                             .get_bangumi_page_analyzer_with_fallback_in_range(&page_info_for_download, ep_id, max_qn, min_qn)
+                            .await
+                    } else if let (Some(2), Some(ep_id)) = (video_model.source_type, video_model.ep_id.as_ref()) {
+                        // 课程（pugv）使用课程专用API
+                        debug!("使用带质量回退的课程API获取播放地址: ep_id={}", ep_id);
+                        bili_video
+                            .get_pugv_page_analyzer_with_fallback_in_range(&page_info_for_download, ep_id, max_qn, min_qn)
                             .await
                     } else {
                         // 普通视频使用API降级机制（普通视频API -> 番剧API）
@@ -8764,6 +10777,7 @@ async fn fetch_page_video(
                             file_size_bytes: placeholder_size,
                             video_stream_size_bytes: None,
                             audio_stream_size_bytes: placeholder_size,
+                            skip_reason: None,
                         });
                     }
                     return Err(e);
@@ -8771,17 +10785,18 @@ async fn fetch_page_video(
             }
         };
 
-        let download_result = download_page_video_from_streams(
-            &mut streams,
+        let download_result = download_page_video_from_streams(DownloadPageStreamsInput {
+            streams: &mut streams,
             connection,
             page_id,
             downloader,
             video_model,
-            &page_info_for_download,
+            page_info_for_download: &page_info_for_download,
             page_path,
             audio_only,
             filter_option,
-        )
+            staging_root,
+        })
         .await;
 
         match download_result {
@@ -8925,7 +10940,7 @@ fn render_collection_absolute_page_base_name(
         clean_video_name
     };
     let clean_page_name = crate::utils::filenamify::filenamify(page_title.trim());
-    if !clean_page_name.is_empty() && clean_page_name != clean_video_name {
+    let raw = if !clean_page_name.is_empty() && clean_page_name != clean_video_name {
         format!(
             "S{:02}E{:03} - {} - {}",
             season_number.max(1),
@@ -8940,7 +10955,12 @@ fn render_collection_absolute_page_base_name(
             episode_number.max(1),
             clean_video_name
         )
-    }
+    };
+
+    // 上面两个标题各自只按 200 字节限长，拼接后整体仍可能达到 400+ 字节。
+    // 这里对最终结果再做一次字节级智能截断（优先截掉靠后的分P标题），
+    // 保证基名 + 附属后缀不超过文件系统单段 255 字节上限。
+    crate::utils::filenamify::cap_path_segments_bytes(&raw, crate::utils::filenamify::MAX_BASENAME_BYTES)
 }
 
 fn valid_chapters_from_chapters(chapters: Vec<VideoChapter>, bvid: &str, page: i32) -> Result<Vec<ValidChapter>> {
@@ -9058,12 +11078,10 @@ async fn preallocate_chapter_episode_plans(
             let semaphore = semaphore.clone();
             let token = token.clone();
             async move {
-                let _permit = match tokio::select! {
+                let _permit = tokio::select! {
                     biased;
                     _ = token.cancelled() => return None,
                     permit = semaphore.acquire_owned() => permit.ok()?,
-                } {
-                    permit => permit,
                 };
 
                 let original_first_episode_number = match video_source {
@@ -9420,16 +11438,28 @@ fn chapter_output_path(
     Ok(parent.join(format!("{stem} - {:02} - {}.{}", index + 1, chapter_name, ext)))
 }
 
-async fn split_page_chapters_after_download(
-    bili_video: &Video<'_>,
-    video_model: &video::Model,
-    source_page: &page::Model,
-    page_info: &PageInfo,
-    page_path: &Path,
+struct SplitChaptersInput<'a> {
+    bili_video: &'a Video<'a>,
+    video_model: &'a video::Model,
+    source_page: &'a page::Model,
+    page_info: &'a PageInfo,
+    page_path: &'a Path,
     naming: ChapterOutputNaming,
     planned_chapters: Option<Vec<ValidChapter>>,
     token: CancellationToken,
-) -> Result<Option<ChapterSplitOutcome>> {
+}
+
+async fn split_page_chapters_after_download(p: SplitChaptersInput<'_>) -> Result<Option<ChapterSplitOutcome>> {
+    let SplitChaptersInput {
+        bili_video,
+        video_model,
+        source_page,
+        page_info,
+        page_path,
+        naming,
+        planned_chapters,
+        token,
+    } = p;
     if !page_path.exists() {
         bail!("downloaded media file does not exist: {}", page_path.display());
     }
@@ -9936,17 +11966,30 @@ pub struct PageDanmakuFetchResult {
     pub sync_update: Option<crate::workflow_danmaku::PageDanmakuSyncUpdate>,
 }
 
-pub async fn fetch_page_danmaku(
+pub(crate) struct FetchPageDanmakuInput<'a> {
     should_run: bool,
-    bili_client: &BiliClient,
-    video_model: &video::Model,
-    page_model: &page::Model,
-    _connection: &DatabaseConnection,
-    config: &crate::config::Config,
-    page_info: &PageInfo,
+    bili_client: &'a BiliClient,
+    video_model: &'a video::Model,
+    page_model: &'a page::Model,
+    _connection: &'a DatabaseConnection,
+    config: &'a crate::config::Config,
+    page_info: &'a PageInfo,
     danmaku_path: PathBuf,
     token: CancellationToken,
-) -> Result<PageDanmakuFetchResult> {
+}
+
+pub async fn fetch_page_danmaku(p: FetchPageDanmakuInput<'_>) -> Result<PageDanmakuFetchResult> {
+    let FetchPageDanmakuInput {
+        should_run,
+        bili_client,
+        video_model,
+        page_model,
+        _connection,
+        config,
+        page_info,
+        danmaku_path,
+        token,
+    } = p;
     const SIDECAR_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     if !should_run {
@@ -10000,17 +12043,17 @@ pub async fn fetch_page_danmaku(
         _ = token.cancelled() => return Err(anyhow!("Download cancelled")),
         res = tokio::time::timeout(
             SIDECAR_REQUEST_TIMEOUT,
-            crate::workflow_danmaku::sync_page_danmaku(
-                &bili_video,
+            crate::workflow_danmaku::sync_page_danmaku(crate::workflow_danmaku::SyncPageDanmakuInput {
+                bili_video: &bili_video,
                 config,
                 video_model,
-                page_model,
-                page_info,
-                &danmaku_path,
-                None,
-                Utc::now(),
-                token.clone(),
-            ),
+                db_page: page_model,
+                fresh: page_info,
+                danmaku_path: &danmaku_path,
+                next_stage: None,
+                now: Utc::now(),
+                token: token.clone(),
+            }),
         ) => match res {
             Ok(inner) => inner?,
             Err(_) => {
@@ -10029,27 +12072,53 @@ pub async fn fetch_page_danmaku(
     })
 }
 
-pub async fn fetch_page_subtitle(
+pub(crate) struct FetchPageSubtitleInput<'a> {
     should_run: bool,
-    bili_client: &BiliClient,
-    video_model: &video::Model,
-    page_info: &PageInfo,
-    subtitle_path: &Path,
+    bili_client: &'a BiliClient,
+    video_model: &'a video::Model,
+    page_info: &'a PageInfo,
+    subtitle_path: &'a Path,
     download_ai_subtitle: bool,
     ai_subtitle_language: String,
     token: CancellationToken,
-) -> Result<ExecutionStatus> {
+}
+
+/// 空字幕列表时的收尾判定。
+///
+/// 拆成纯函数是为了能被单测覆盖：这里判错一次，就会让「未登录 + AI 轨被挡」的
+/// 视频被永久钉成 `STATUS_OK`，之后补上 Cookie 也不会再拉。
+pub(crate) fn empty_subtitle_status(pending_ai_subtitle: bool) -> ExecutionStatus {
+    if pending_ai_subtitle {
+        ExecutionStatus::RetryLater(anyhow!("AI 字幕需要登录 B 站账号，本页暂无可用字幕轨"))
+    } else {
+        ExecutionStatus::Succeeded
+    }
+}
+
+pub async fn fetch_page_subtitle(p: FetchPageSubtitleInput<'_>) -> Result<ExecutionStatus> {
+    let FetchPageSubtitleInput {
+        should_run,
+        bili_client,
+        video_model,
+        page_info,
+        subtitle_path,
+        download_ai_subtitle,
+        ai_subtitle_language,
+        token,
+    } = p;
     const SIDECAR_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     if !should_run {
         return Ok(ExecutionStatus::Skipped);
     }
     let bili_video = Video::new(bili_client, video_model.bvid.clone());
+    // 双语设置（`zh-CN+en`）需要在把语言码交给接口前先解析出来。
+    let bilingual_request = crate::utils::subtitle::parse_bilingual_language_pair(&ai_subtitle_language);
     let subtitle_options = SubtitleDownloadOptions {
         download_ai_subtitle,
         ai_subtitle_language,
     };
-    let subtitles = tokio::select! {
+    let fetched = tokio::select! {
         biased;
         _ = token.cancelled() => return Err(anyhow!("Download cancelled")),
         res = tokio::time::timeout(SIDECAR_REQUEST_TIMEOUT, bili_video.get_subtitles_with_options(page_info, &subtitle_options)) => match res {
@@ -10064,15 +12133,87 @@ pub async fn fetch_page_subtitle(
             }
         },
     };
+    let pending_ai_subtitle = fetched.pending_ai_subtitle;
+    let incomplete_tracks = fetched.incomplete_tracks;
+    let subtitles = fetched.subtitles;
+    // 双语设置：先从已下载的字幕轨里挑出目标语言与对照语言合并成一条，
+    // 无论是否启用 AI 字幕都生效（人工双语轨同样可以合并）。
+    let bilingual_subtitle = match bilingual_request {
+        Some((primary, secondary)) => {
+            match crate::bilibili::subtitle::merge_bilingual_subtitles(&subtitles, &primary, &secondary) {
+                crate::bilibili::subtitle::BilingualMerge::Merged(merged) => Some(merged),
+                crate::bilibili::subtitle::BilingualMerge::AlreadyBilingual { lan, ratio } => {
+                    tracing::info!(
+                        "双语字幕合并跳过：视频「{}」第 {} 页的「{}」轨本身已是双语（{:.0}% 的字幕行已含对照语言），保留原有文件即可",
+                        video_model.name,
+                        page_info.page,
+                        lan,
+                        ratio * 100.0
+                    );
+                    None
+                }
+                crate::bilibili::subtitle::BilingualMerge::Unavailable => {
+                    if !subtitles.is_empty() {
+                        let downloaded = subtitles
+                            .iter()
+                            .map(|item| item.lan.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        tracing::warn!(
+                            "双语字幕合并跳过：视频「{}」第 {} 页缺少「{}+{}」中的一条轨，已下载：{}",
+                            video_model.name,
+                            page_info.page,
+                            primary,
+                            secondary,
+                            downloaded
+                        );
+                    }
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(merged) = bilingual_subtitle {
+        let path = subtitle_path.with_extension(format!("{}.srt", merged.lan));
+        ensure_parent_dir_for_file(&path).await.map_err(std::io::Error::other)?;
+        tokio::fs::write(path, merged.body).await?;
+    }
+    if subtitles.is_empty() {
+        // 空列表有两种含义，必须分开处理，否则其中一种会被永久钉成「已完成」：
+        //
+        // 1) AI 轨被登录态挡住（`pending_ai_subtitle`）：未登录时接口会返回
+        //    `need_login_subtitle=true` + 空列表，这是可恢复的，必须走重试，
+        //    否则用户补上 Cookie 后这一页再也不会拉字幕——正是要修的主场景。
+        // 2) 这个视频确实没有字幕轨（或用户没开 AI 字幕）：按完成收尾，
+        //    避免连续重试 3 轮刷 warn；用户之后打开开关会由配置变更复位状态位。
+        if pending_ai_subtitle {
+            warn!(
+                "视频「{}」第 {} 页未取到任何字幕轨，且接口声明 AI 字幕需要登录 B 站账号：补上有效 Cookie 后将在后续扫描重试",
+                video_model.name, page_info.page
+            );
+        } else {
+            debug!(
+                "视频「{}」第 {} 页没有可下载的字幕轨，本轮不写入 .srt",
+                video_model.name, page_info.page
+            );
+        }
+        return Ok(empty_subtitle_status(pending_ai_subtitle));
+    }
+    let total = subtitles.len();
+    // 单轨文件名必须与双语合并产物共用语言标签归一：
+    // `ai-zh` 直接写进 `xxx.ai-zh.srt` 会被媒体库当成未知语言轨。
     let tasks = subtitles
         .into_iter()
         .map(|subtitle| async move {
-            let path = subtitle_path.with_extension(format!("{}.srt", subtitle.lan));
+            let path = subtitle_sidecar_path(subtitle_path, &subtitle.lan, subtitle.is_ai);
             ensure_parent_dir_for_file(&path).await.map_err(std::io::Error::other)?;
-            tokio::fs::write(path, subtitle.body.to_string()).await
+            tokio::fs::write(path, subtitle.body.to_string())
+                .await
+                .map_err(anyhow::Error::from)
         })
         .collect::<FuturesUnordered<_>>();
-    tokio::time::timeout(SIDECAR_REQUEST_TIMEOUT, tasks.try_collect::<Vec<()>>())
+    let outcomes: Vec<anyhow::Result<()>> = tokio::time::timeout(SIDECAR_REQUEST_TIMEOUT, tasks.collect::<Vec<_>>())
         .await
         .map_err(|_| {
             anyhow!(
@@ -10081,7 +12222,35 @@ pub async fn fetch_page_subtitle(
                 video_model.name,
                 page_info.page
             )
-        })??;
+        })?;
+    // 单个文件写失败只影响该语言轨，其余 .srt 照常保留。
+    let written = keep_successful(outcomes).with_context(|| {
+        format!(
+            "视频「{}」第 {} 页的全部 {} 个字幕文件均写入失败",
+            video_model.name, page_info.page, total
+        )
+    })?;
+    if written.is_partial() {
+        // 写失败的轨不能静默当成功：已落盘的保留，本页按可重试收尾，
+        // 由 `STATUS_MAX_RETRY` 兜住上限，避免一次磁盘瞬时错误永久丢轨。
+        return Ok(ExecutionStatus::RetryLater(anyhow!(
+            "{} 个字幕文件写入失败（已成功 {} 个）: {}",
+            written.failed,
+            written.values.len(),
+            written.first_error_summary()
+        )));
+    }
+    if incomplete_tracks {
+        // 有轨在下载/解析阶段就失败了，重试一轮把缺的补齐。
+        return Ok(ExecutionStatus::RetryLater(anyhow!("部分字幕轨未取到，后续扫描将重试")));
+    }
+    if pending_ai_subtitle {
+        // 人工轨已经落盘，但 AI 轨被登录态挡住：不能把字幕位钉成完成状态，
+        // 否则用户补上 Cookie 后这一页再也不会拉 AI 字幕。
+        return Ok(ExecutionStatus::RetryLater(anyhow!(
+            "AI 字幕需要登录 B 站账号，人工轨已保存、AI 轨待后续扫描补齐"
+        )));
+    }
     Ok(ExecutionStatus::Succeeded)
 }
 
@@ -10155,7 +12324,10 @@ pub async fn generate_page_nfo(
                 } else {
                     // 普通单页视频生成Movie
                     use crate::utils::nfo::Movie;
-                    NFO::Movie(Movie::from_video_with_pages(video_model, &[page_model.clone()]))
+                    NFO::Movie(Movie::from_video_with_pages(
+                        video_model,
+                        std::slice::from_ref(page_model),
+                    ))
                 }
             } else {
                 use crate::utils::nfo::Episode;
@@ -10226,7 +12398,7 @@ pub async fn fetch_video_poster(
     debug!("  custom_fanart_url: {:?}", custom_fanart_url);
 
     // 下载thumb封面（依赖should_run参数，重置状态后会强制重新下载）
-    let Some(thumb_url) = custom_cover_url.or_else(|| {
+    let Some(thumb_url) = custom_cover_url.or({
         if allow_video_cover_fallback {
             Some(video_model.cover.as_str())
         } else {
@@ -10497,7 +12669,7 @@ pub async fn fetch_bangumi_poster(
     // 下载 poster.jpg 文件（依赖should_run参数，重置状态后会强制重新下载）
     ensure_parent_dir_for_file(&poster_path).await?;
 
-    let Some(poster_url) = custom_poster_url.or_else(|| {
+    let Some(poster_url) = custom_poster_url.or({
         if allow_video_cover_fallback {
             Some(video_model.cover.as_str())
         } else {
@@ -10603,27 +12775,49 @@ pub async fn generate_video_nfo(
     Ok(ExecutionStatus::Succeeded)
 }
 
-/// 为合集生成带有合集信息的TVShow NFO
-pub async fn generate_collection_video_nfo(
+pub(crate) struct CollectionNfoInput<'a> {
     should_generate_tvshow_nfo: bool,
     should_generate_season_nfo: bool,
     suppress_season_label_in_title: bool,
-    video_model: &video::Model,
-    collection_name: Option<&str>,
-    season_collection_name: Option<&str>,
-    collection_cover: Option<&str>,
-    upper_intro: Option<&str>,
-    plot_link_override: Option<&str>,
-    uniqueid_override: Option<&str>,
-    season_plot_link_override: Option<&str>,
-    season_uniqueid_override: Option<&str>,
+    video_model: &'a video::Model,
+    collection_name: Option<&'a str>,
+    season_collection_name: Option<&'a str>,
+    collection_cover: Option<&'a str>,
+    upper_intro: Option<&'a str>,
+    plot_link_override: Option<&'a str>,
+    uniqueid_override: Option<&'a str>,
+    season_plot_link_override: Option<&'a str>,
+    season_uniqueid_override: Option<&'a str>,
     nfo_path: PathBuf,
     season_number: i32,
     total_seasons: Option<i32>,
     total_episodes: Option<i32>,
     season_total_episodes: Option<i32>,
     season_nfo_path: Option<PathBuf>,
-) -> Result<ExecutionStatus> {
+}
+
+/// 为合集生成带有合集信息的TVShow NFO
+pub async fn generate_collection_video_nfo(p: CollectionNfoInput<'_>) -> Result<ExecutionStatus> {
+    let CollectionNfoInput {
+        should_generate_tvshow_nfo,
+        should_generate_season_nfo,
+        suppress_season_label_in_title,
+        video_model,
+        collection_name,
+        season_collection_name,
+        collection_cover,
+        upper_intro,
+        plot_link_override,
+        uniqueid_override,
+        season_plot_link_override,
+        season_uniqueid_override,
+        nfo_path,
+        season_number,
+        total_seasons,
+        total_episodes,
+        season_total_episodes,
+        season_nfo_path,
+    } = p;
     if !should_generate_tvshow_nfo && !should_generate_season_nfo {
         return Ok(ExecutionStatus::Skipped);
     }
@@ -11535,6 +13729,235 @@ async fn get_video_count_for_source(video_source: &VideoSourceEnum, connection: 
     Ok(count as usize)
 }
 
+// ============================ 课程（pugv）详情填充 ============================
+
+// ============================ 漫画详情填充 ============================
+
+/// 批量填充漫画章节的分页记录。
+///
+/// 作品详情接口一次返回整部漫画的 `ep_list`（含每话 `image_count`），
+/// 因此一个漫画源只请求一次；真实页面尺寸在下载阶段拿到页面清单后再回填。
+async fn fill_manga_videos(
+    manga_videos: Vec<video::Model>,
+    connection: &DatabaseConnection,
+    video_source: &VideoSourceEnum,
+) -> Result<()> {
+    let VideoSourceEnum::MangaSource(manga_source) = video_source else {
+        return Ok(());
+    };
+    let Some(media_id) = manga_source.media_id.clone() else {
+        warn!("漫画源「{}」缺少 comic_id，跳过章节详情填充", manga_source.name);
+        return Ok(());
+    };
+
+    let page_counts = match crate::bilibili::manga::fetch_comic_detail(&media_id).await {
+        Ok(comic) => {
+            info!("漫画「{}」获取到 {} 话元信息", comic.title, comic.episodes.len());
+            comic
+                .episodes
+                .into_iter()
+                .map(|episode| (episode.ep_id, episode.image_count.max(1)))
+                .collect::<HashMap<String, u32>>()
+        }
+        Err(error) => {
+            warn!("获取漫画 mc{} 详情失败，将退化为按已有信息填充: {:#}", media_id, error);
+            HashMap::new()
+        }
+    };
+
+    for video_model in manga_videos {
+        if let Err(error) = process_manga_video(video_model, &page_counts, connection, video_source).await {
+            error!("处理漫画章节失败: {:#}", error);
+        }
+    }
+    Ok(())
+}
+
+/// 填充单个漫画章节的分页记录。
+async fn process_manga_video(
+    video_model: video::Model,
+    page_counts: &HashMap<String, u32>,
+    connection: &DatabaseConnection,
+    video_source: &VideoSourceEnum,
+) -> Result<()> {
+    let Some(ep_id) = video_model.ep_id.clone() else {
+        warn!("漫画章节「{}」缺少 ep_id，跳过详情填充", video_model.name);
+        return Ok(());
+    };
+    // 详情接口没取到时保守按 1 页处理，下载阶段会用真实页面清单纠正
+    let page_count = page_counts.get(&ep_id).copied().unwrap_or(1).max(1);
+
+    let existing = page::Entity::find()
+        .filter(page::Column::VideoId.eq(video_model.id))
+        .count(connection)
+        .await
+        .context("统计漫画分页失败")?;
+
+    let txn = crate::database::begin_traced_transaction(connection, "workflow.fill_manga_pages").await?;
+    if existing == 0 {
+        for pid in 1..=page_count as i32 {
+            page::ActiveModel {
+                video_id: Set(video_model.id),
+                cid: Set(0),
+                pid: Set(pid),
+                name: Set(format!("第{}页", pid)),
+                duration: Set(0),
+                download_status: Set(0),
+                created_at: Set(crate::utils::time_format::now_standard_string()),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await
+            .with_context(|| format!("插入漫画分页失败: video_id={}, pid={}", video_model.id, pid))?;
+        }
+    }
+
+    let mut video_active_model: bili_sync_entity::video::ActiveModel = video_model.into();
+    video_source.set_relation_id(&mut video_active_model);
+    video_active_model.single_page = Set(Some(page_count <= 1));
+    video_active_model.tags = Set(Some(serde_json::Value::Array(vec![])));
+    video_active_model.save(&txn).await?;
+    txn.commit().await?;
+    notify_videos_changed();
+    Ok(())
+}
+
+/// 批量填充课程课时详情。
+///
+/// 课程详情接口一次就能拿到整门课的「ep_id -> (cid, duration)」映射，
+/// 因此按 season 分组后每个课程只请求一次。
+async fn fill_pugv_videos(
+    bili_client: &BiliClient,
+    pugv_videos: Vec<video::Model>,
+    connection: &DatabaseConnection,
+    video_source: &VideoSourceEnum,
+) -> Result<()> {
+    let mut videos_by_season: HashMap<String, Vec<video::Model>> = HashMap::new();
+    let mut videos_without_season = Vec::new();
+
+    for video_model in pugv_videos {
+        match &video_model.season_id {
+            Some(season_id) => videos_by_season.entry(season_id.clone()).or_default().push(video_model),
+            None => videos_without_season.push(video_model),
+        }
+    }
+
+    for (season_id, videos) in videos_by_season {
+        let pugv = crate::bilibili::pugv::Pugv::new(bili_client, Some(season_id.clone()), None);
+        let episodes_map = match pugv.get_season_info().await {
+            Ok(info) => {
+                let title = info["title"].as_str().unwrap_or(&season_id).to_string();
+                info!(
+                    "课程 {}「{}」获取到 {} 个课时信息",
+                    season_id,
+                    title,
+                    info["episodes"].as_array().map(|v| v.len()).unwrap_or(0)
+                );
+                build_pugv_episode_map(&info)
+            }
+            Err(e) => {
+                warn!("获取课程 {} 详情失败，将使用视频记录里已有的 cid: {:#}", season_id, e);
+                HashMap::new()
+            }
+        };
+
+        for video_model in videos {
+            if let Err(e) = process_pugv_video(video_model, &episodes_map, connection, video_source).await {
+                error!("处理课程视频失败: {}", e);
+            }
+        }
+    }
+
+    // 理论上不该出现（入库时一定带 season_id），兜底处理避免视频卡在未填充状态
+    for video_model in videos_without_season {
+        warn!("课程视频「{}」缺少 season_id，尝试用已有 cid 填充", video_model.name);
+        if let Err(e) = process_pugv_video(video_model, &HashMap::new(), connection, video_source).await {
+            error!("处理课程视频失败: {}", e);
+        }
+    }
+
+    Ok(())
+}
+
+/// 从课程详情构造 ep_id -> (cid, duration 秒) 映射
+fn build_pugv_episode_map(info: &serde_json::Value) -> HashMap<String, (i64, u32)> {
+    let mut map = HashMap::new();
+    let Some(episodes) = info["episodes"].as_array() else {
+        return map;
+    };
+    for episode in episodes {
+        let Some(ep_id) = episode["id"].as_i64() else {
+            continue;
+        };
+        let cid = episode["cid"].as_i64().unwrap_or_default();
+        if cid <= 0 {
+            continue;
+        }
+        let duration = episode["duration"].as_i64().unwrap_or_default().max(0) as u32;
+        map.insert(ep_id.to_string(), (cid, duration));
+    }
+    map
+}
+
+/// 填充单个课程课时的 cid / page 记录。
+///
+/// 课程课时在入库时就带了 cid，因此这里不需要额外发请求；
+/// `episodes_map` 只用于补齐时长等展示信息。
+async fn process_pugv_video(
+    video_model: video::Model,
+    episodes_map: &HashMap<String, (i64, u32)>,
+    connection: &DatabaseConnection,
+    video_source: &VideoSourceEnum,
+) -> Result<()> {
+    let Some(ep_id) = video_model.ep_id.as_deref() else {
+        warn!("课程「{}」缺少 EP ID，跳过详情填充", video_model.name);
+        return Ok(());
+    };
+
+    let (actual_cid, duration) = match episodes_map.get(ep_id).copied() {
+        Some(v) if v.0 > 0 => v,
+        _ => match video_model.cid {
+            Some(cid) if cid > 0 => (cid, 0),
+            _ => {
+                warn!(
+                    "课程「{}」(EP{}) 无法获取 CID，跳过详情填充（保留未填充状态便于下次重试）",
+                    video_model.name, ep_id
+                );
+                return Ok(());
+            }
+        },
+    };
+
+    let should_update_video_cid = video_model.cid.is_none();
+
+    let txn = crate::database::begin_traced_transaction(connection, "workflow.fill_pugv_single_page").await?;
+
+    let page_info = PageInfo {
+        cid: actual_cid,
+        page: 1,
+        name: video_model.name.clone(),
+        duration,
+        first_frame: None,
+        dimension: None,
+    };
+
+    create_pages(vec![page_info], &video_model, &txn).await?;
+
+    let mut video_active_model: bili_sync_entity::video::ActiveModel = video_model.into();
+    video_source.set_relation_id(&mut video_active_model);
+    if should_update_video_cid {
+        video_active_model.cid = Set(Some(actual_cid));
+    }
+    video_active_model.single_page = Set(Some(true)); // 课程的每个课时都是单页
+    video_active_model.tags = Set(Some(serde_json::Value::Array(vec![])));
+    video_active_model.save(&txn).await?;
+
+    txn.commit().await?;
+    notify_videos_changed();
+
+    Ok(())
+}
+
 /// 获取特定视频源已识别的分P数量，用于少量视频但超多分P的投稿源触发下载保护。
 async fn get_page_count_for_source(video_source: &VideoSourceEnum, connection: &DatabaseConnection) -> Result<usize> {
     let count = page::Entity::find()
@@ -12056,8 +14479,8 @@ async fn get_submission_single_collection_like_season_number(
             .and_then(|v| i32::try_from(v).ok())
             .filter(|v| *v > 0);
         let mapped_up_mid = row.try_get_by_index::<i64>(1).ok();
-        if mapped_season_id.is_some() && mapped_up_mid == Some(up_mid) {
-            mapped_season_id.unwrap()
+        if let Some(mapped_season_id) = mapped_season_id.filter(|_| mapped_up_mid == Some(up_mid)) {
+            mapped_season_id
         } else {
             let max_row = connection
                 .query_one(Statement::from_sql_and_values(
@@ -12178,8 +14601,8 @@ async fn get_submission_multipage_season_number(
             .and_then(|v| i32::try_from(v).ok())
             .filter(|v| *v > 0);
         let mapped_up_mid = row.try_get_by_index::<i64>(1).ok();
-        if mapped_season_id.is_some() && mapped_up_mid == Some(up_mid) {
-            mapped_season_id.unwrap()
+        if let Some(mapped_season_id) = mapped_season_id.filter(|_| mapped_up_mid == Some(up_mid)) {
+            mapped_season_id
         } else {
             let max_row = connection
                 .query_one(Statement::from_sql_and_values(
@@ -13279,8 +15702,8 @@ async fn get_submission_source_season_number(
             .and_then(|v| i32::try_from(v).ok())
             .filter(|v| *v > 0);
         let mapped_up_mid = row.try_get_by_index::<i64>(1).ok();
-        if mapped_season_id.is_some() && mapped_up_mid == Some(up_mid) {
-            mapped_season_id.unwrap()
+        if let Some(mapped_season_id) = mapped_season_id.filter(|_| mapped_up_mid == Some(up_mid)) {
+            mapped_season_id
         } else {
             let max_row = connection
                 .query_one(Statement::from_sql_and_values(
@@ -13474,8 +15897,8 @@ async fn get_collection_source_season_number(
             .and_then(|v| i32::try_from(v).ok())
             .filter(|v| *v > 0);
         let mapped_up_mid = row.try_get_by_index::<i64>(1).ok();
-        if mapped_season_id.is_some() && mapped_up_mid == Some(collection_source.m_id) {
-            mapped_season_id.unwrap()
+        if let Some(mapped_season_id) = mapped_season_id.filter(|_| mapped_up_mid == Some(collection_source.m_id)) {
+            mapped_season_id
         } else {
             let max_row = connection
                 .query_one(Statement::from_sql_and_values(
@@ -14478,7 +16901,7 @@ fn resolve_sidecar_base_name(base_path: &std::path::Path, rendered_name: Option<
     });
 
     let from_rendered_name = rendered_name.and_then(|name| {
-        name.rsplit(|c| c == '/' || c == '\\').find_map(|segment| {
+        name.rsplit(['/', '\\']).find_map(|segment| {
             let value = segment.trim();
             (!value.is_empty()).then_some(value.to_string())
         })
@@ -14821,6 +17244,8 @@ mod tests {
             is_charge_video: Set(false),
             charge_can_play: Set(false),
             total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
         }
         .insert(db)
         .await
@@ -15092,10 +17517,7 @@ mod tests {
 
         let large = LargeSourceDownloadPolicy::from_config(&config, 1001, 10, 10, 3, 2);
         assert!(large.active);
-        assert_eq!(
-            large.trigger_reasons,
-            vec![LargeSourceDownloadTrigger::SourceVideoCount]
-        );
+        assert_eq!(large.trigger_reasons, vec![LargeSourceDownloadTrigger::SourceVideo]);
         assert_eq!(large.video_concurrency, 1);
         assert_eq!(large.page_concurrency, 1);
         assert_eq!(large.max_videos_per_round, None);
@@ -15117,15 +17539,72 @@ mod tests {
         assert!(source_page_large.active);
         assert_eq!(
             source_page_large.trigger_reasons,
-            vec![LargeSourceDownloadTrigger::SourcePageCount]
+            vec![LargeSourceDownloadTrigger::SourcePage]
         );
 
         let pending_page_large = LargeSourceDownloadPolicy::from_config(&config, 10, 0, 1001, 3, 2);
         assert!(pending_page_large.active);
         assert_eq!(
             pending_page_large.trigger_reasons,
-            vec![LargeSourceDownloadTrigger::PendingPageCount]
+            vec![LargeSourceDownloadTrigger::PendingPage]
         );
+    }
+
+    #[test]
+    fn audio_only_stream_filter_relaxes_video_min_quality() {
+        let video_filter = FilterOption {
+            video_min_quality: crate::bilibili::VideoQuality::Quality720p,
+            ..FilterOption::default()
+        };
+
+        let audio_filter = stream_filter_for_download(&video_filter, true);
+        assert_eq!(
+            audio_filter.video_min_quality,
+            crate::bilibili::VideoQuality::Quality360p
+        );
+
+        let normal_filter = stream_filter_for_download(&video_filter, false);
+        assert_eq!(
+            normal_filter.video_min_quality,
+            crate::bilibili::VideoQuality::Quality720p
+        );
+    }
+
+    #[test]
+    fn audio_only_low_quality_video_still_selects_audio_stream() {
+        let payload = serde_json::json!({
+            "dash": {
+                "video": [
+                    { "base_url": "https://example.com/480p.m4s", "id": 32, "codecid": 7 }
+                ],
+                "audio": [
+                    { "base_url": "https://example.com/192k.m4s", "id": 30280 }
+                ]
+            }
+        });
+        let video_filter = FilterOption {
+            video_min_quality: crate::bilibili::VideoQuality::Quality720p,
+            ..FilterOption::default()
+        };
+
+        let mut normal_analyzer = PageAnalyzer::new(payload.clone());
+        assert!(
+            normal_analyzer.best_stream(&video_filter).is_err(),
+            "普通视频模式仍应拒绝低于 720P 的视频"
+        );
+
+        let mut audio_analyzer = PageAnalyzer::new(payload);
+        let audio_filter = stream_filter_for_download(&video_filter, true);
+        match audio_analyzer
+            .best_stream(&audio_filter)
+            .expect("纯音频模式应允许 480P 视频作为音频载体")
+        {
+            BestStream::VideoAudio {
+                audio: Some(VideoStream::DashAudio { .. }),
+                ..
+            } => {}
+            other => panic!("应选择独立音频流，实际: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -15230,26 +17709,277 @@ mod tests {
             ..Default::default()
         };
 
-        let result = fetch_page_video(
-            true,
-            &bili_client,
-            &video_model,
-            &db,
-            1,
-            &downloader,
-            &page_info,
-            &page_path,
-            false,
-            false,
-            &FilterOption::default(),
-            CancellationToken::new(),
-        )
+        let result = fetch_page_video(FetchPageVideoInput {
+            should_run: true,
+            bili_client: &bili_client,
+            video_model: &video_model,
+            connection: &db,
+            page_id: 1,
+            downloader: &downloader,
+            page_info: &page_info,
+            page_path: &page_path,
+            audio_only: false,
+            download_charge_videos: false,
+            filter_option: &FilterOption::default(),
+            staging_root: None,
+            token: CancellationToken::new(),
+        })
         .await
         .expect("关闭源级充电视频下载时应直接跳过媒体下载");
 
         assert!(matches!(result.status, ExecutionStatus::Succeeded));
         assert_eq!(result.file_size_bytes, None);
         assert!(!page_path.exists(), "关闭充电视频下载不应创建媒体或占位文件");
+    }
+
+    #[tokio::test]
+    async fn apply_ai_rename_folder_updates_filesystem_and_db_paths() {
+        use crate::utils::ai_rename::{apply_ai_rename_folder, AiRenameContext, FolderToRename};
+        use bili_sync_entity::page;
+        use bili_sync_entity::video;
+        use sea_orm::QueryFilter;
+
+        let db = create_test_db("ai-rename-folder").await;
+        let root = unique_temp_dir("ai-rename-folder-root");
+        let folder = root.join("旧文件夹");
+        let p1 = folder.join("P01.mp4");
+        let p2 = folder.join("P02.mp4");
+        std::fs::create_dir_all(&folder).expect("应能创建临时文件夹");
+        std::fs::write(&p1, b"x").expect("应能创建测试文件");
+        std::fs::write(&p2, b"x").expect("应能创建测试文件");
+
+        // 插入多P视频（single_page=false）与两个分页
+        insert_test_video_with_status(&db, 1, 1, 0).await;
+        {
+            let db_video = video::Entity::find_by_id(1)
+                .one(&db)
+                .await
+                .expect("应能查询测试视频")
+                .expect("测试视频应存在");
+            let mut active_video: video::ActiveModel = db_video.into();
+            active_video.path = Set(folder.to_string_lossy().to_string());
+            active_video.single_page = Set(Some(false));
+            active_video.update(&db).await.expect("应能更新测试视频");
+        }
+        insert_test_page_with_status(&db, 1, 1, 0).await;
+        insert_test_page_with_status(&db, 2, 1, 0).await;
+        for (page_id, path) in [(1, &p1), (2, &p2)] {
+            let db_page = page::Entity::find_by_id(page_id)
+                .one(&db)
+                .await
+                .expect("应能查询测试分页")
+                .expect("测试分页应存在");
+            let mut active_page: page::ActiveModel = db_page.into();
+            active_page.path = Set(Some(path.to_string_lossy().to_string()));
+            active_page.update(&db).await.expect("应能更新分页路径");
+        }
+
+        let folder_info = FolderToRename {
+            path: folder.clone(),
+            current_name: "旧文件夹".to_string(),
+            ctx: AiRenameContext {
+                title: "测试视频".to_string(),
+                owner: "测试UP".to_string(),
+                bvid: "BVTEST0000000001".to_string(),
+                ..Default::default()
+            },
+            video_id: 1,
+            bvid: "BVTEST0000000001".to_string(),
+        };
+
+        let renamed = apply_ai_rename_folder(&db, "test", &folder_info, "新文件夹名")
+            .await
+            .expect("应能重命名文件夹");
+        assert!(renamed, "应执行文件夹重命名");
+
+        // 文件系统：文件夹已改名，分页文件仍在
+        let new_folder = root.join("新文件夹名");
+        assert!(new_folder.is_dir(), "新文件夹应存在");
+        assert!(!folder.exists(), "旧文件夹应不存在");
+        assert!(new_folder.join("P01.mp4").is_file(), "P01 应跟随移动到新文件夹");
+        assert!(new_folder.join("P02.mp4").is_file(), "P02 应跟随移动到新文件夹");
+
+        // 数据库：video.path 与所有 page.path 都已同步更新
+        let db_video = video::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .expect("应能查询测试视频")
+            .expect("测试视频应存在");
+        assert_eq!(db_video.path, new_folder.to_string_lossy().to_string());
+        let pages = page::Entity::find()
+            .filter(page::Column::VideoId.eq(1))
+            .all(&db)
+            .await
+            .expect("应能查询分页");
+        assert_eq!(pages.len(), 2, "应有 2 个分页");
+        for db_page in pages {
+            let path = db_page.path.expect("分页路径应存在");
+            assert!(
+                path.starts_with(&new_folder.to_string_lossy().to_string()),
+                "分页路径应更新到新文件夹: {path}"
+            );
+            assert!(std::path::Path::new(&path).is_file(), "分页文件应存在于新路径: {path}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cleanup_empty_dir_chain_removes_empty_dirs_but_keeps_source_root() {
+        let root = unique_temp_dir("cleanup-empty-chain");
+        let up_dir = root.join("UP名");
+        let video_dir = up_dir.join("视频文件夹");
+        std::fs::create_dir_all(&video_dir).expect("应能创建测试目录");
+
+        // 空目录链：视频文件夹 + UP 目录都应删除，源根保留
+        let removed = cleanup_empty_dir_chain(&video_dir, &root, "测试")
+            .await
+            .expect("应能清理空目录链");
+        assert_eq!(removed, 2, "视频文件夹与 UP 目录都应删除");
+        assert!(!video_dir.exists(), "空视频文件夹应被删除");
+        assert!(!up_dir.exists(), "空 UP 目录应被删除");
+        assert!(root.exists(), "视频源根目录应保留");
+
+        // 含文件的目录不删除
+        let up_dir2 = root.join("UP名2");
+        let video_dir2 = up_dir2.join("视频文件夹2");
+        std::fs::create_dir_all(&video_dir2).expect("应能创建测试目录");
+        std::fs::write(video_dir2.join("P01.mp4"), b"x").expect("应能写入测试文件");
+        let removed = cleanup_empty_dir_chain(&video_dir2, &root, "测试")
+            .await
+            .expect("应能清理空目录链");
+        assert_eq!(removed, 0, "含文件的视频文件夹不应被删除");
+        assert!(video_dir2.is_dir(), "含文件的视频文件夹应保留");
+        assert!(up_dir2.is_dir(), "含子内容的 UP 目录应保留");
+
+        // start == stop：不删除源根
+        let removed = cleanup_empty_dir_chain(&root, &root, "测试")
+            .await
+            .expect("应能清理空目录链");
+        assert_eq!(removed, 0, "源根目录不应被删除");
+        assert!(root.exists(), "源根目录应保留");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cleanup_skipped_video_sidecars_removes_empty_up_dir() {
+        use crate::adapter::VideoSourceEnum;
+        use bili_sync_entity::{favorite, video};
+
+        let db = create_test_db("cleanup-skipped-dirs").await;
+        let root = unique_temp_dir("cleanup-skipped-dirs-root");
+        let up_dir = root.join("软糯小面包");
+        std::fs::create_dir_all(&up_dir).expect("应能创建测试空目录");
+
+        // 收藏夹源（路径即源根目录）
+        let fav = favorite::ActiveModel {
+            id: Set(1),
+            f_id: Set(100),
+            name: Set("测试 老剧".to_string()),
+            path: Set(root.to_string_lossy().to_string()),
+            created_at: Set("2026-01-01 00:00:00".to_string()),
+            latest_row_at: Set("2026-01-01 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            filter_option: Set(None),
+            keyword_filters: Set(None),
+            keyword_filter_mode: Set(None),
+            blacklist_keywords: Set(None),
+            whitelist_keywords: Set(None),
+            keyword_case_sensitive: Set(false),
+            min_duration_seconds: Set(None),
+            max_duration_seconds: Set(None),
+            published_after: Set(None),
+            published_before: Set(None),
+            audio_only: Set(false),
+            audio_only_m4a_only: Set(false),
+            flat_folder: Set(false),
+            split_chapters_after_download: Set(false),
+            download_charge_videos: Set(true),
+            download_danmaku: Set(false),
+            download_subtitle: Set(false),
+            download_ai_subtitle: Set(false),
+            ai_subtitle_language: Set("zh-CN".to_string()),
+            ai_rename: Set(false),
+            ai_rename_video_prompt: Set(String::new()),
+            ai_rename_audio_prompt: Set(String::new()),
+            ai_rename_enable_multi_page: Set(false),
+            ai_rename_enable_collection: Set(false),
+            ai_rename_enable_bangumi: Set(false),
+            ai_rename_rename_parent_dir: Set(false),
+        }
+        .insert(&db)
+        .await
+        .expect("应能插入测试收藏夹源");
+
+        // 未达最低下载标准（已跳过）的单P视频：状态全 7，skip_reason 非空，path 指向空目录
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let skipped_status: u32 = VideoStatus::from([STATUS_OK; 5]).into();
+        video::ActiveModel {
+            id: Set(1),
+            collection_id: Set(None),
+            favorite_id: Set(Some(1)),
+            watch_later_id: Set(None),
+            submission_id: Set(None),
+            source_id: Set(None),
+            source_type: Set(None),
+            upper_id: Set(1000),
+            upper_name: Set("软糯小面包".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(None),
+            name: Set("测试视频".to_string()),
+            path: Set(up_dir.to_string_lossy().to_string()),
+            category: Set(1),
+            bvid: Set("BV1PK411W7bE".to_string()),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(now),
+            pubtime: Set(now),
+            favtime: Set(now),
+            download_status: Set(skipped_status),
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(Some(true)),
+            created_at: Set("2026-01-01 00:00:00".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(true),
+            cid: Set(None),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(Some(
+                "未达到设定的最低分辨率（最低 Quality720p，实际最高 Quality480p），已跳过下载".to_string(),
+            )),
+            metadata_refresh_pending: Set(false),
+        }
+        .insert(&db)
+        .await
+        .expect("应能插入测试视频");
+
+        let source = VideoSourceEnum::Favorite(fav.clone());
+        let removed = cleanup_completed_skipped_video_sidecars(&source, &db)
+            .await
+            .expect("应能清理跳过视频残留");
+        assert!(removed >= 1, "应至少删除残留的空目录，实际删除 {} 个", removed);
+        assert!(!up_dir.exists(), "未达最低下载标准视频的空 UP 目录应被删除");
+        assert!(root.exists(), "视频源根目录应保留");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     async fn insert_test_submission(
@@ -15710,6 +18440,8 @@ mod tests {
             is_charge_video: false,
             charge_can_play: false,
             total_file_size_bytes: None,
+            skip_reason: None,
+            metadata_refresh_pending: false,
         };
 
         let resolved = resolve_final_video_path("/videos/new-path", "/videos/old-path", Some(&latest_video));
@@ -16181,26 +18913,26 @@ mod tests {
         let tvshow_path = dir.join("tvshow.nfo");
         let season_path = dir.join("Season 01").join("season.nfo");
 
-        let status = generate_collection_video_nfo(
-            true,
-            true,
-            true,
-            &video,
-            Some("多P系列根目录"),
-            Some("测试多P视频"),
-            None,
-            Some("测试简介"),
-            None,
-            None,
-            None,
-            None,
-            tvshow_path.clone(),
-            1,
-            Some(1),
-            Some(3),
-            Some(3),
-            Some(season_path.clone()),
-        )
+        let status = generate_collection_video_nfo(CollectionNfoInput {
+            should_generate_tvshow_nfo: true,
+            should_generate_season_nfo: true,
+            suppress_season_label_in_title: true,
+            video_model: &video,
+            collection_name: Some("多P系列根目录"),
+            season_collection_name: Some("测试多P视频"),
+            collection_cover: None,
+            upper_intro: Some("测试简介"),
+            plot_link_override: None,
+            uniqueid_override: None,
+            season_plot_link_override: None,
+            season_uniqueid_override: None,
+            nfo_path: tvshow_path.clone(),
+            season_number: 1,
+            total_seasons: Some(1),
+            total_episodes: Some(3),
+            season_total_episodes: Some(3),
+            season_nfo_path: Some(season_path.clone()),
+        })
         .await
         .expect("生成多P Season 结构 NFO不应失败");
 
@@ -16222,6 +18954,539 @@ mod tests {
         assert!(
             season_nfo.contains("<title>测试多P视频</title>"),
             "多P Season 结构 season.nfo 应使用视频标题"
+        );
+    }
+
+    /// 回归：空字幕结果改为有限次重试后，若把视频级状态直接判为下载失败，
+    /// 每个「本来没有字幕」的视频都会连续收到失败通知。
+    #[test]
+    fn subtitle_retry_only_does_not_report_download_failure() {
+        assert!(super::subtitle_retry_is_only_incomplete(1, false, true));
+        assert!(super::subtitle_retry_is_only_incomplete(3, false, true));
+        // 全部完成时不该走「待重试」分支（应正常返回 Succeeded）
+        assert!(!super::subtitle_retry_is_only_incomplete(super::STATUS_OK, false, true));
+        // 有其它子任务未完成、或有分页直接报错时，仍按真实失败处理
+        assert!(!super::subtitle_retry_is_only_incomplete(1, true, true));
+        assert!(!super::subtitle_retry_is_only_incomplete(1, false, false));
+    }
+
+    /// 回归：空字幕列表 + 「AI 轨被登录态挡住」必须按可重试收尾。
+    /// 旧实现一看到空列表就直接 `Succeeded`，早于 `pending_ai_subtitle` 判断，
+    /// 于是未登录时这类视频一次都不会重试（补上 Cookie 也不会）。
+    #[test]
+    fn empty_subtitle_list_retries_when_ai_track_hidden_by_login() {
+        use crate::error::ExecutionStatus;
+
+        assert!(matches!(
+            super::empty_subtitle_status(true),
+            ExecutionStatus::RetryLater(_)
+        ));
+        assert!(matches!(
+            super::empty_subtitle_status(false),
+            ExecutionStatus::Succeeded
+        ));
+    }
+
+    fn relocation_root_and_season() -> (PathBuf, PathBuf) {
+        let root = PathBuf::from("/tmp/bili-sync-library/Shake It");
+        let season = root.join("Season 01");
+        (root, season)
+    }
+
+    fn legacy_page_candidate(root: &Path, season: &Path) -> PageRelocationCandidate {
+        PageRelocationCandidate {
+            old_path: root.join("2026-03-28-BV1HiXxBuEFt-P01.mp4"),
+            target_path: season.join("P01.mp4"),
+            old_exists: true,
+            target_exists: false,
+            sidecar_names: vec![
+                "2026-03-28-BV1HiXxBuEFt-P01.mp4".to_string(),
+                "2026-03-28-BV1HiXxBuEFt-P01.zh-CN.default.ass".to_string(),
+                "2026-03-28-BV1HiXxBuEFt-P01.zho.ass".to_string(),
+                "2026-03-28-BV1HiXxBuEFt-P01.srt".to_string(),
+                "2026-03-28-BV1HiXxBuEFt-P01.nfo".to_string(),
+                "2026-03-28-BV1HiXxBuEFt-P01-thumb.jpg".to_string(),
+                "2026-03-28-BV1HiXxBuEFt-P01-fanart.jpg".to_string(),
+                "cover.jpg".to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn relocation_plan_moves_root_page_and_sidecars_into_season() {
+        let (root, season) = relocation_root_and_season();
+        let relocations = plan_page_relocations(true, &root, &season, &[legacy_page_candidate(&root, &season)]);
+        assert_eq!(relocations.len(), 7);
+        assert_eq!(relocations[0].to, season.join("P01.mp4"));
+        assert_eq!(relocations[0].from, root.join("2026-03-28-BV1HiXxBuEFt-P01.mp4"));
+        assert!(relocations
+            .iter()
+            .any(|item| item.to == season.join("P01.zh-CN.default.ass")));
+        assert!(relocations.iter().any(|item| item.to == season.join("P01.zho.ass")));
+        assert!(relocations.iter().any(|item| item.to == season.join("P01.srt")));
+        assert!(relocations.iter().any(|item| item.to == season.join("P01.nfo")));
+        assert!(relocations.iter().any(|item| item.to == season.join("P01-thumb.jpg")));
+        assert!(relocations.iter().any(|item| item.to == season.join("P01-fanart.jpg")));
+        assert!(!relocations.iter().any(|item| item.to == season.join("P01.cover.jpg")));
+    }
+
+    #[test]
+    fn relocation_plan_skips_page_already_in_season() {
+        let (root, season) = relocation_root_and_season();
+        let mut candidate = legacy_page_candidate(&root, &season);
+        candidate.old_path = season.join("P01.mp4");
+        candidate.target_path = season.join("P01.mp4");
+        assert!(plan_page_relocations(true, &root, &season, &[candidate]).is_empty());
+    }
+
+    #[test]
+    fn relocation_plan_skips_page_already_at_target_path() {
+        let (root, _season) = relocation_root_and_season();
+        let path = root.join("P01.mp4");
+        let candidate = PageRelocationCandidate {
+            old_path: path.clone(),
+            target_path: path,
+            old_exists: true,
+            target_exists: true,
+            sidecar_names: Vec::new(),
+        };
+        assert!(plan_page_relocations(true, &root, &root, &[candidate]).is_empty());
+    }
+
+    #[test]
+    fn relocation_plan_skips_when_target_already_exists() {
+        let (root, season) = relocation_root_and_season();
+        let mut candidate = legacy_page_candidate(&root, &season);
+        candidate.target_exists = true;
+        assert!(plan_page_relocations(true, &root, &season, &[candidate]).is_empty());
+    }
+
+    #[test]
+    fn relocation_plan_is_empty_when_disabled() {
+        let (root, season) = relocation_root_and_season();
+        let candidate = legacy_page_candidate(&root, &season);
+        assert!(plan_page_relocations(false, &root, &season, &[candidate]).is_empty());
+    }
+
+    #[test]
+    fn relocation_sidecar_matching_only_covers_known_suffixes() {
+        assert_eq!(
+            relocation_sidecar_remainder("old.zh-CN.default.ass", "old"),
+            Some(".zh-CN.default.ass")
+        );
+        assert_eq!(relocation_sidecar_remainder("old.ai-zh.srt", "old"), Some(".ai-zh.srt"));
+        assert_eq!(relocation_sidecar_remainder("old.srt", "old"), Some(".srt"));
+        assert_eq!(relocation_sidecar_remainder("old.nfo", "old"), Some(".nfo"));
+        assert_eq!(relocation_sidecar_remainder("old-thumb.jpg", "old"), Some("-thumb.jpg"));
+        assert_eq!(
+            relocation_sidecar_remainder("old-fanart.jpg", "old"),
+            Some("-fanart.jpg")
+        );
+        assert_eq!(relocation_sidecar_remainder("old.mp4", "old"), None);
+        assert_eq!(relocation_sidecar_remainder("other.ass", "old"), None);
+        assert_eq!(relocation_sidecar_remainder("old", "old"), None);
+    }
+
+    #[test]
+    fn staging_work_path_returns_none_without_root() {
+        let final_path = Path::new("/library/Shake It/P01.mp4");
+        assert_eq!(staging_work_path(final_path, None), None);
+    }
+
+    #[test]
+    fn staging_work_path_ignores_relative_root() {
+        let final_path = Path::new("/library/Shake It/P01.mp4");
+        assert_eq!(staging_work_path(final_path, Some(Path::new("rel/stage"))), None);
+    }
+
+    #[test]
+    fn staging_work_path_is_stable_and_keeps_file_name() {
+        let root = Path::new("/staging");
+        let first = Path::new("/library/Shake It/P01.mp4");
+        let second = Path::new("/library/Shake It/Season 01/P01.mp4");
+
+        let first_work = staging_work_path(first, Some(root)).expect("应能派生暂存路径");
+        let again = staging_work_path(first, Some(root)).expect("应能派生暂存路径");
+        let second_work = staging_work_path(second, Some(root)).expect("应能派生暂存路径");
+
+        assert_eq!(first_work, again);
+        assert_ne!(first_work, second_work);
+        assert_eq!(first_work.file_name(), Some(std::ffi::OsStr::new("P01.mp4")));
+        assert_eq!(
+            first_work.parent().map(Path::to_path_buf),
+            Some(root.join(staging_work_dir_name(first)))
+        );
+    }
+
+    #[test]
+    fn staged_move_requires_copy_only_for_cross_device_errors() {
+        assert!(staged_move_requires_copy(Some(18)));
+        assert!(staged_move_requires_copy(Some(17)));
+        assert!(!staged_move_requires_copy(Some(13)));
+        assert!(!staged_move_requires_copy(None));
+    }
+
+    #[tokio::test]
+    async fn move_staged_file_moves_file_and_cleans_empty_staging_dir() {
+        let root = unique_temp_dir("staging-move");
+        let staging_dir = root.join("staging").join("hash-a");
+        let target_dir = root.join("library").join("Shake It");
+        tokio::fs::create_dir_all(&staging_dir).await.expect("创建暂存目录");
+        tokio::fs::create_dir_all(&target_dir).await.expect("创建目标目录");
+        let from = staging_dir.join("P01.mp4");
+        let to = target_dir.join("P01.mp4");
+        tokio::fs::write(&from, b"staged-bytes").await.expect("写入暂存文件");
+
+        move_staged_file(&from, &to).await.expect("应能移动暂存文件");
+
+        assert!(!from.exists());
+        assert_eq!(
+            tokio::fs::read(&to).await.expect("读取目标文件"),
+            b"staged-bytes".to_vec()
+        );
+        assert!(!staging_dir.exists(), "空的暂存子目录应被清理");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn move_staged_file_keeps_source_when_target_dir_is_not_writable() {
+        let root = unique_temp_dir("staging-error");
+        let staging_dir = root.join("staging").join("hash-b");
+        tokio::fs::create_dir_all(&staging_dir).await.expect("创建暂存目录");
+        let from = staging_dir.join("P01.mp4");
+        tokio::fs::write(&from, b"keep-me").await.expect("写入暂存文件");
+        // 父路径上放一个同名普通文件，创建目标目录必然失败
+        let blocked_parent = root.join("blocked");
+        tokio::fs::write(&blocked_parent, b"not-a-dir")
+            .await
+            .expect("写入占位文件");
+        let to = blocked_parent.join("P01.mp4");
+
+        let result = move_staged_file(&from, &to).await;
+
+        assert!(result.is_err(), "目标目录不可创建时应报错");
+        assert!(from.exists(), "失败时必须保留暂存文件");
+        assert_eq!(tokio::fs::read(&from).await.expect("读取暂存文件"), b"keep-me".to_vec());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn staging_resume_sidecar_stays_next_to_staged_media() {
+        let root = Path::new("/staging");
+        let final_path = Path::new("/library/Shake It/P01.mp4");
+        let work_path = staging_work_path(final_path, Some(root)).expect("应能派生暂存路径");
+        let sidecar = crate::downloader::resume_sidecar_path(&work_path);
+        let media_sidecar = crate::downloader::resume_sidecar_path(final_path);
+
+        assert_eq!(sidecar.file_name(), Some(std::ffi::OsStr::new("P01.mp4.resume")));
+        assert_eq!(sidecar.parent(), work_path.parent());
+        assert_ne!(sidecar.parent(), media_sidecar.parent());
+    }
+
+    #[tokio::test]
+    async fn move_staged_dir_renames_directory_into_target() {
+        let root = unique_temp_dir("staging-dir-move");
+        let staging_dir = root.join("staging").join("hash-dir");
+        tokio::fs::create_dir_all(staging_dir.join("nested"))
+            .await
+            .expect("创建暂存目录");
+        tokio::fs::write(staging_dir.join("01.jpg"), b"one")
+            .await
+            .expect("写入暂存文件");
+        tokio::fs::write(staging_dir.join("nested").join("02.mp4"), b"two")
+            .await
+            .expect("写入嵌套暂存文件");
+        let target = root.join("library").join("Shake It-images");
+
+        move_staged_dir(&staging_dir, &target).await.expect("移动暂存目录");
+
+        assert!(!staging_dir.exists(), "源目录应被移走");
+        assert_eq!(
+            tokio::fs::read(target.join("01.jpg")).await.expect("读取目标文件"),
+            b"one".to_vec()
+        );
+        assert_eq!(
+            tokio::fs::read(target.join("nested").join("02.mp4"))
+                .await
+                .expect("读取嵌套目标文件"),
+            b"two".to_vec()
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn move_staged_dir_merges_files_into_existing_target() {
+        let root = unique_temp_dir("staging-dir-merge");
+        let staging_dir = root.join("staging").join("hash-dir");
+        tokio::fs::create_dir_all(&staging_dir).await.expect("创建暂存目录");
+        tokio::fs::write(staging_dir.join("02.jpg"), b"new")
+            .await
+            .expect("写入暂存文件");
+        let target = root.join("library").join("Shake It-images");
+        tokio::fs::create_dir_all(&target).await.expect("创建目标目录");
+        tokio::fs::write(target.join("01.jpg"), b"old")
+            .await
+            .expect("写入目标文件");
+
+        move_staged_dir(&staging_dir, &target).await.expect("合并暂存目录");
+
+        assert_eq!(
+            tokio::fs::read(target.join("01.jpg")).await.expect("读取目标文件"),
+            b"old".to_vec(),
+            "目标目录里已有的文件不能被覆盖"
+        );
+        assert_eq!(
+            tokio::fs::read(target.join("02.jpg")).await.expect("读取新文件"),
+            b"new".to_vec()
+        );
+        assert!(!staging_dir.exists(), "源目录应被移走");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_download_temp_files_moves_temp_and_resume() {
+        let root = unique_temp_dir("staging-legacy-migrate");
+        let media_dir = root.join("library").join("Shake It");
+        tokio::fs::create_dir_all(&media_dir).await.expect("创建媒体目录");
+        let final_path = media_dir.join("P01.mp4");
+        let legacy = final_path.with_extension("tmp_video");
+        tokio::fs::write(&legacy, b"partial").await.expect("写入旧临时文件");
+        let legacy_resume = crate::downloader::resume_sidecar_path(&legacy);
+        tokio::fs::write(&legacy_resume, b"P01.mp4\n0,4194303\n")
+            .await
+            .expect("写入旧断点记录");
+        let work_path = root.join("staging").join("hash-dir").join("P01.mp4");
+        let work_temp = work_path.with_extension("tmp_video");
+
+        migrate_legacy_download_temp_files(&final_path, &work_path).await;
+
+        assert!(!legacy.exists(), "旧临时文件应被移走");
+        assert_eq!(
+            tokio::fs::read(&work_temp).await.expect("读取暂存临时文件"),
+            b"partial".to_vec()
+        );
+        assert_eq!(
+            tokio::fs::read(crate::downloader::resume_sidecar_path(&work_temp))
+                .await
+                .expect("读取暂存断点记录"),
+            b"P01.mp4\n0,4194303\n".to_vec(),
+            "断点记录内容必须原样保留"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_temp_file_keeps_newer_staging_file() {
+        let root = unique_temp_dir("staging-legacy-keep");
+        let staging_dir = root.join("staging").join("hash-dir");
+        tokio::fs::create_dir_all(&staging_dir).await.expect("创建暂存目录");
+        let target = staging_dir.join("P01.tmp_video");
+        tokio::fs::write(&target, b"newer").await.expect("写入暂存文件");
+        let legacy = root.join("P01.tmp_video");
+        tokio::fs::write(&legacy, b"older").await.expect("写入旧临时文件");
+
+        migrate_legacy_temp_file(&legacy, &target).await;
+
+        assert_eq!(
+            tokio::fs::read(&target).await.expect("读取暂存文件"),
+            b"newer".to_vec(),
+            "不得覆盖暂存里更新的文件"
+        );
+        assert_eq!(
+            tokio::fs::read(&legacy).await.expect("读取旧临时文件"),
+            b"older".to_vec(),
+            "旧文件应保持原状"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn resolve_download_staging_root_prefers_explicit_absolute_path() {
+        let resolved = resolve_download_staging_root(
+            Some(Path::new("/mnt/staging")),
+            Some(Path::new("/mnt/library/合集")),
+            Path::new("/mnt/library/合集"),
+        );
+        assert_eq!(resolved, Some(PathBuf::from("/mnt/staging")));
+    }
+
+    #[test]
+    fn resolve_download_staging_root_uses_parent_of_source_root() {
+        let resolved = resolve_download_staging_root(
+            None,
+            Some(Path::new("/mnt/library/合集")),
+            Path::new("/mnt/library/合集"),
+        );
+        assert_eq!(
+            resolved,
+            Some(PathBuf::from("/mnt/library").join(AUTO_STAGING_DIR_NAME))
+        );
+    }
+
+    #[test]
+    fn resolve_download_staging_root_keeps_source_root_when_no_parent() {
+        let resolved = resolve_download_staging_root(None, Some(Path::new("/")), Path::new("/mnt/library"));
+        assert_eq!(resolved, Some(Path::new("/").join(AUTO_STAGING_DIR_NAME)));
+    }
+
+    #[test]
+    fn resolve_download_staging_root_falls_back_to_media_dir() {
+        let resolved = resolve_download_staging_root(None, None, Path::new("/mnt/library/合集"));
+        assert_eq!(
+            resolved,
+            Some(Path::new("/mnt/library/合集").join(AUTO_STAGING_DIR_NAME))
+        );
+    }
+
+    #[test]
+    fn resolve_download_staging_root_rejects_relative_explicit_path() {
+        let resolved = resolve_download_staging_root(
+            Some(Path::new("rel/stage")),
+            Some(Path::new("/mnt/library/合集")),
+            Path::new("/mnt/library/合集"),
+        );
+        assert_eq!(resolved, None);
+    }
+
+    fn upper_rename_test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "bili-sync-upper-rename-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).expect("创建测试目录");
+        root
+    }
+
+    #[test]
+    fn plan_upper_rename_uses_filenamified_directory_names() {
+        let root = Path::new("/mnt/library/关注douyin");
+        let (old_dir, new_dir) = plan_upper_rename(root, "白铭（想接正片）", "白铭").expect("应规划出迁移路径");
+        assert_eq!(old_dir, root.join("白铭(想接正片)"));
+        assert_eq!(new_dir, root.join("白铭"));
+    }
+
+    #[test]
+    fn plan_upper_rename_skips_identical_or_empty_names() {
+        let root = Path::new("/mnt/library/关注douyin");
+        assert_eq!(plan_upper_rename(root, "白铭", "白铭"), None);
+        assert_eq!(plan_upper_rename(root, "", "白铭"), None);
+        assert_eq!(plan_upper_rename(root, "白铭", "  "), None);
+    }
+
+    #[test]
+    fn replace_upper_path_prefix_rewrites_only_matching_prefix() {
+        let old_dir = Path::new("/mnt/library/关注douyin/白铭(想接正片)");
+        let new_dir = Path::new("/mnt/library/关注douyin/白铭");
+        let updated = replace_upper_path_prefix(
+            "/mnt/library/关注douyin/白铭(想接正片)/作品/2024-01-01-稿件.mp4",
+            old_dir,
+            new_dir,
+        );
+        assert_eq!(
+            updated.as_deref(),
+            Some("/mnt/library/关注douyin/白铭/作品/2024-01-01-稿件.mp4")
+        );
+        assert_eq!(
+            replace_upper_path_prefix("/mnt/library/其它/作品.mp4", old_dir, new_dir),
+            None
+        );
+        assert_eq!(replace_upper_path_prefix("", old_dir, new_dir), None);
+    }
+
+    #[tokio::test]
+    async fn merge_directory_contents_moves_files_into_existing_target() {
+        let root = upper_rename_test_root("merge-existing");
+        let src = root.join("白铭(想接正片)");
+        let dst = root.join("白铭");
+        std::fs::create_dir_all(src.join("作品")).expect("创建源目录");
+        std::fs::create_dir_all(&dst).expect("创建目标目录");
+        std::fs::write(src.join("作品").join("a.mp4"), b"a").expect("写入源文件");
+        std::fs::write(src.join("b.nfo"), b"b").expect("写入源文件");
+        std::fs::write(dst.join("c.mp4"), b"c").expect("写入目标文件");
+        let (moved, conflicts) = merge_directory_contents(&src, &dst).await.expect("合并应成功");
+        assert_eq!(moved, 2);
+        assert_eq!(conflicts, 0);
+        assert!(dst.join("作品").join("a.mp4").is_file());
+        assert!(dst.join("b.nfo").is_file());
+        assert!(dst.join("c.mp4").is_file());
+        assert!(!src.join("b.nfo").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn merge_directory_contents_keeps_target_on_conflict() {
+        let root = upper_rename_test_root("merge-conflict");
+        let src = root.join("白铭(想接正片)");
+        let dst = root.join("白铭");
+        std::fs::create_dir_all(&src).expect("创建源目录");
+        std::fs::create_dir_all(&dst).expect("创建目标目录");
+        std::fs::write(src.join("same.mp4"), b"old").expect("写入旧文件");
+        std::fs::write(dst.join("same.mp4"), b"new").expect("写入新文件");
+        let (moved, conflicts) = merge_directory_contents(&src, &dst).await.expect("合并应成功");
+        assert_eq!(moved, 0);
+        assert_eq!(conflicts, 1);
+        assert_eq!(std::fs::read(dst.join("same.mp4")).expect("读取目标文件"), b"new");
+        assert_eq!(std::fs::read(src.join("same.mp4")).expect("旧文件应保留"), b"old");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn merge_directory_contents_is_idempotent_when_old_dir_missing() {
+        let root = upper_rename_test_root("merge-missing");
+        let src = root.join("不存在");
+        let dst = root.join("白铭");
+        let (moved, conflicts) = merge_directory_contents(&src, &dst)
+            .await
+            .expect("缺失源目录应安静返回");
+        assert_eq!((moved, conflicts), (0, 0));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn is_placeholder_upper_name_matches_placeholders() {
+        for name in ["未知", "番剧", "课程", "漫画", "UP主", "", "   "] {
+            assert!(is_placeholder_upper_name(name), "{name:?} 应视为占位名");
+        }
+        assert!(!is_placeholder_upper_name("老番茄"));
+    }
+
+    #[test]
+    fn should_migrate_bilibili_upper_rename_skips_placeholder_and_same_name() {
+        assert!(should_migrate_bilibili_upper_rename("老番茄", "老番茄改名了"));
+        assert!(!should_migrate_bilibili_upper_rename("老番茄", " 老番茄 "));
+        assert!(!should_migrate_bilibili_upper_rename("未知", "老番茄"));
+        assert!(!should_migrate_bilibili_upper_rename("老番茄", "未知"));
+        assert!(!should_migrate_bilibili_upper_rename("", "老番茄"));
+    }
+
+    #[test]
+    fn plan_submission_upper_rename_accepts_real_rename() {
+        let planned = plan_submission_upper_rename(Some(("老番茄", "/library/老番茄")), "老番茄改名了");
+        assert_eq!(planned, Some(("老番茄".to_string(), PathBuf::from("/library/老番茄"))));
+    }
+
+    #[test]
+    fn plan_submission_upper_rename_skips_missing_path_or_unchanged_name() {
+        assert_eq!(plan_submission_upper_rename(None, "新名字"), None);
+        assert_eq!(plan_submission_upper_rename(Some(("老番茄", "")), "新名字"), None);
+        assert_eq!(
+            plan_submission_upper_rename(Some(("老番茄", "/library/老番茄")), "老番茄"),
+            None
+        );
+        assert_eq!(
+            plan_submission_upper_rename(Some(("未知", "/library/未知")), "老番茄"),
+            None
         );
     }
 

@@ -36,4 +36,4 @@ services:
     #       memory: 2G
     #     reservations:
     #       cpus: '0.5'
-    #       memory: 500M 
+    #       memory: 500M

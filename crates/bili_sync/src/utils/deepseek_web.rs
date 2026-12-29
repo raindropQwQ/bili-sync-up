@@ -368,7 +368,7 @@ impl DeepSeekWebClient {
         let client_stream_id = format!(
             "{}-{}",
             chrono::Local::now().format("%Y%m%d"),
-            uuid::Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
+            &uuid::Uuid::new_v4().to_string().replace("-", "")[..16]
         );
 
         // parent_message_id 需要转换为数字类型（服务器要求 u32）
@@ -465,11 +465,14 @@ impl DeepSeekWebClient {
         let mut message_id: Option<String> = None;
         let mut chunk_count = 0;
         let mut current_event_type: Option<String> = None;
+        // 记录最近一次非限频 hint 错误：如果整个响应没有任何正文，
+        // 用它给出真实失败原因，而不是笼统的「DeepSeek 响应为空」。
+        let mut last_hint_error: Option<String> = None;
 
         for line in body.lines() {
             // 解析 event 类型行
-            if line.starts_with("event:") {
-                current_event_type = Some(line[6..].trim().to_string());
+            if let Some(event) = line.strip_prefix("event:") {
+                current_event_type = Some(event.trim().to_string());
                 continue;
             }
 
@@ -492,9 +495,18 @@ impl DeepSeekWebClient {
                         return Err(anyhow!("SESSION_LIMIT_REACHED: {}", content));
                     }
 
-                    // 其他 hint 错误也记录
+                    // 限频：DeepSeek Web 不返回 HTTP 429，而是在 hint 里回「消息发送过于频繁，请稍后重试」。
+                    // 必须转成明确错误，让上层按长退避重试，而不是被当成普通 hint 吞掉。
+                    if hint_type == Some("error") && is_rate_limit_hint(content) {
+                        return Err(anyhow!("RATE_LIMITED: {}", content));
+                    }
+
+                    // 其他 hint 错误也记录，并留作「响应为空」时的真实原因
                     if hint_type == Some("error") {
                         warn!("DeepSeek hint 错误: {}", content);
+                        if !content.is_empty() {
+                            last_hint_error = Some(content.to_string());
+                        }
                     }
                 }
                 current_event_type = None;
@@ -622,6 +634,11 @@ impl DeepSeekWebClient {
         }
 
         if full_response.is_empty() {
+            // hint 里已经有明确错误原因时，把它带出来：日志能看到真实原因，
+            // 且错误串不带 HTTP 状态码，上层仍按可重试错误处理。
+            if let Some(content) = last_hint_error {
+                return Err(anyhow!("AI 返回错误: {}", content));
+            }
             return Err(anyhow!(
                 "DeepSeek 响应为空，原始响应: {}...",
                 &body[..body.len().min(200)]
@@ -636,6 +653,55 @@ impl DeepSeekWebClient {
 
         Ok((full_response, message_id))
     }
+}
+
+/// 判断 SSE hint 文本是否表示限频
+///
+/// DeepSeek Web 的限频没有 HTTP 状态码，只在 hint 事件里返回一段中文/英文文本，
+/// 例如「消息发送过于频繁，请稍后重试」；英文统一按小写比较。
+fn is_rate_limit_hint(content: &str) -> bool {
+    let lower = content.to_lowercase();
+    lower.contains("频繁") || lower.contains("稍后重试") || lower.contains("too many") || lower.contains("rate limit")
+}
+
+/// 使用 DeepSeek Web API 生成原始响应（不清洗）
+///
+/// # 参数
+/// - `token`: DeepSeek Web Token
+/// - `session`: 会话信息（可选，如果为 None 则创建新会话）
+/// - `prompt`: 用户消息
+/// - `timeout_seconds`: 超时时间
+///
+/// # 返回
+/// - (原始响应文本, 更新后的会话信息)
+pub async fn deepseek_web_generate_raw(
+    token: &str,
+    session: Option<DeepSeekSession>,
+    prompt: &str,
+    timeout_seconds: u64,
+) -> Result<(String, DeepSeekSession)> {
+    // 检查并更新 WASM（仅首次调用时执行）
+    super::deepseek_pow::check_and_update_wasm().await;
+
+    let client = DeepSeekWebClient::new(token, timeout_seconds)?;
+
+    // 获取或创建会话
+    let (session_id, parent_message_id) = match session {
+        Some(s) => (s.session_id, s.parent_message_id),
+        None => (client.create_session().await?, None),
+    };
+
+    // 发送消息
+    let (response, new_message_id) = client
+        .send_message(&session_id, parent_message_id.as_deref(), prompt, timeout_seconds)
+        .await?;
+
+    let updated_session = DeepSeekSession {
+        session_id,
+        parent_message_id: new_message_id,
+    };
+
+    Ok((response, updated_session))
 }
 
 #[cfg(test)]
@@ -679,6 +745,46 @@ data: {"v":"HY2020_2024-06-09\", \"三国bigbig_2024-06-09\"]"}
     }
 
     #[test]
+    fn parse_sse_response_maps_rate_limit_hint_to_rate_limited_error() {
+        let client = DeepSeekWebClient::new("token", 10).expect("client should build");
+
+        for content in [
+            "消息发送过于频繁，请稍后重试",
+            "Too Many Requests",
+            "rate limit exceeded",
+        ] {
+            let body = format!("event: hint\ndata: {{\"type\":\"error\",\"content\":\"{content}\"}}\n");
+            let err = client.parse_sse_response(&body).expect_err("限频 hint 必须返回错误");
+            let message = err.to_string();
+            assert!(
+                message.starts_with("RATE_LIMITED: "),
+                "限频 hint 必须转成 RATE_LIMITED 错误: {message}"
+            );
+            assert!(message.contains(content), "错误串要保留原始 hint 内容: {message}");
+        }
+
+        // 非限频 hint 且整段响应没有正文：应把 hint 的真实原因带出来，
+        // 但不能伪装成 RATE_LIMITED（否则 web 限频判断会把普通错误误当限频）。
+        let body = "event: hint\ndata: {\"type\":\"error\",\"content\":\"对话生成出错，请重试其他问题\"}\n";
+        let err = client
+            .parse_sse_response(body)
+            .expect_err("非限频 hint 且无正文时应返回错误");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("AI 返回错误: "),
+            "应带上 hint 的真实错误原因: {message}"
+        );
+        assert!(
+            message.contains("对话生成出错，请重试其他问题"),
+            "错误串要保留原始 hint 内容: {message}"
+        );
+        assert!(
+            !message.starts_with("RATE_LIMITED:"),
+            "非限频 hint 不能伪装成限频错误: {message}"
+        );
+    }
+
+    #[test]
     fn parse_sse_response_keeps_nested_batch_fragment_prefix() {
         let client = DeepSeekWebClient::new("token", 10).expect("client should build");
         let body = r#"data: {"p":"response","o":"BATCH","v":[{"p":"fragments","o":"BATCH","v":[{"o":"APPEND","v":[{"id":3,"type":"RESPONSE","content":"[\"","references":[],"stage_id":2}]},{"p":"-2/status","o":"SET","v":"FINISHED"}]},{"p":"has_pending_fragment","o":"SET","v":false}]}
@@ -690,44 +796,4 @@ data: {"v":"HY2020 2024-06-09\", \"三国bigbig 2024-06-09\"]"}
 
         assert_eq!(response, r#"["ZHY2020 2024-06-09", "三国bigbig 2024-06-09"]"#);
     }
-}
-
-/// 使用 DeepSeek Web API 生成原始响应（不清洗）
-///
-/// # 参数
-/// - `token`: DeepSeek Web Token
-/// - `session`: 会话信息（可选，如果为 None 则创建新会话）
-/// - `prompt`: 用户消息
-/// - `timeout_seconds`: 超时时间
-///
-/// # 返回
-/// - (原始响应文本, 更新后的会话信息)
-pub async fn deepseek_web_generate_raw(
-    token: &str,
-    session: Option<DeepSeekSession>,
-    prompt: &str,
-    timeout_seconds: u64,
-) -> Result<(String, DeepSeekSession)> {
-    // 检查并更新 WASM（仅首次调用时执行）
-    super::deepseek_pow::check_and_update_wasm().await;
-
-    let client = DeepSeekWebClient::new(token, timeout_seconds)?;
-
-    // 获取或创建会话
-    let (session_id, parent_message_id) = match session {
-        Some(s) => (s.session_id, s.parent_message_id),
-        None => (client.create_session().await?, None),
-    };
-
-    // 发送消息
-    let (response, new_message_id) = client
-        .send_message(&session_id, parent_message_id.as_deref(), prompt, timeout_seconds)
-        .await?;
-
-    let updated_session = DeepSeekSession {
-        session_id,
-        parent_message_id: new_message_id,
-    };
-
-    Ok((response, updated_session))
 }

@@ -1,27 +1,37 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { page } from '$app/stores';
 	import api from '$lib/api';
 	import StatusEditor from '$lib/components/status-editor.svelte';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { DANMAKU_SYNC_STAGE_LABELS } from '$lib/consts';
 	import VideoCard from '$lib/components/video-card.svelte';
+	import MangaReader from '$lib/components/manga-reader.svelte';
 	import { setBreadcrumb } from '$lib/stores/breadcrumb';
 	import {
 		appStateStore,
 		setVideoIds,
 		setCurrentPage,
 		setVideoListInfo,
-		setTotalCount,
+		setPlatform,
 		ToQuery
 	} from '$lib/stores/filter';
 	import { buildVideosRequest } from '$lib/utils/videos.js';
-	import type { ApiError, UpdateVideoStatusRequest, VideoResponse, VideoSourceTag } from '$lib/types';
+	import type {
+		ApiError,
+		UpdateVideoStatusRequest,
+		VideoResponse,
+		VideoSourceTag
+	} from '$lib/types';
 	import { IsMobile } from '$lib/hooks/is-mobile.svelte.js';
 	import ChevronLeftIcon from '@lucide/svelte/icons/chevron-left';
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
 	import EditIcon from '@lucide/svelte/icons/edit';
 	import PlayIcon from '@lucide/svelte/icons/play';
+	import BookOpenIcon from '@lucide/svelte/icons/book-open';
+	import ImageIcon from '@lucide/svelte/icons/image';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import TrashIcon from '@lucide/svelte/icons/trash-2';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -39,7 +49,13 @@
 	let statusEditorLoading = false;
 	let showVideoPlayer = false;
 	let currentPlayingPageIndex = 0;
-	let onlinePlayMode = false; // false: 本地播放, true: B站内嵌播放
+	let onlinePlayMode = false; // false: 本地播放, true: 平台内嵌播放（抖音已取消在线播放）
+	let imageViewMode = false;
+	let currentImageIndex = 0;
+	let imageUrls: string[] = [];
+	let isImagePost = false;
+	let imagePostVideoOnly = false;
+	let safeImageIndex = 0;
 	let deleteDialogOpen = false;
 	let deleting = false;
 	let refreshingVideoDanmaku = false;
@@ -48,12 +64,58 @@
 	let videoDetailLoadToken = 0;
 	let lastPlaybackNoticeKey: string | null = null;
 	let chargeLockedDisplayMode: 'local' | null = null;
+	$: routeResourceId = $page.params.id ?? '';
+	$: isYouTube = routeResourceId.startsWith('youtube-');
+	$: isDouyin = routeResourceId.startsWith('douyin-');
+	$: isTikTok = routeResourceId.startsWith('tiktok-');
+	$: isExternal = isYouTube || isDouyin || isTikTok;
+	let externalPlatform: 'bilibili' | 'youtube' | 'douyin' | 'tiktok' = 'bilibili';
+	$: externalPlatform = isTikTok
+		? 'tiktok'
+		: isDouyin
+			? 'douyin'
+			: isYouTube
+				? 'youtube'
+				: 'bilibili';
+	$: platformLabel = isTikTok ? 'TikTok' : isDouyin ? '抖音' : isYouTube ? 'YouTube' : 'B站';
+	// 内嵌播放器尺寸：TikTok 竖屏固定尺寸居中；B站/YouTube 16:9 横屏铺满。抖音已取消在线播放。
+	$: embeddedFrameStyle = isTikTok
+		? 'width: min(100%, 360px); height: 740px; margin-inline: auto;'
+		: 'aspect-ratio: 16/9; max-height: 70vh;';
+	$: imageUrls = videoData?.video.image_urls ?? [];
+	$: isImagePost = Boolean(videoData?.video.is_image_post);
+	// 漫画源：一话就是一个 CBZ 压缩包，详情页用网页阅读器代替视频播放器
+	$: isMangaChapter = videoData?.source?.source_type === 'manga';
+	// 只由视频段组成的图集（多段视频/动态）没有原图，不能再提示「图片尚未下载」
+	$: imagePostVideoOnly = Boolean(videoData?.video.image_post_video_only);
+	$: imagePostVideoEnabled = videoData?.source?.generate_image_post_video ?? true;
+	// 纯图片作品关闭合成后没有本地 MP4；混排作品的分页仍是平台视频，照常可播。
+	$: showLocalVideoButton =
+		!isImagePost ||
+		imagePostVideoEnabled ||
+		imagePostVideoOnly ||
+		(videoData?.pages?.length ?? 0) > 1;
+	$: safeImageIndex =
+		imageUrls.length > 0 ? Math.min(Math.max(currentImageIndex, 0), imageUrls.length - 1) : 0;
+
+	function videoDetailHref(videoId: number) {
+		return resolve(isExternal ? `/video/${externalPlatform}-${videoId}` : `/video/${videoId}`);
+	}
 
 	function showChargeLockedToast(mode: 'local') {
 		const noticeKey = `${currentVideoId}-${safePlayingPageIndex}-${mode}-charge-locked`;
 		if (lastPlaybackNoticeKey === noticeKey) return;
 		lastPlaybackNoticeKey = noticeKey;
-		toast.error('充电视频未充电');
+		toast.error(isTikTok ? '无法下载视频' : isDouyin ? '付费视频未付费' : '充电视频未充电');
+	}
+
+	function showSkipReasonToast() {
+		const noticeKey = `${currentVideoId}-${safePlayingPageIndex}-skip-reason`;
+		if (lastPlaybackNoticeKey === noticeKey) return;
+		lastPlaybackNoticeKey = noticeKey;
+		toast.warning('未达到最低下载标准', {
+			description: videoData?.video.skip_reason ?? '该视频未下载本地媒体，无法进行本地播放'
+		});
 	}
 
 	function getCurrentPageInfo() {
@@ -61,9 +123,18 @@
 		return videoData.pages[safePlayingPageIndex] ?? null;
 	}
 
-	function getEmbeddedBilibiliPlayerUrl() {
+	function getEmbeddedPlayerUrl() {
 		const bvid = videoData?.video.bvid;
 		if (!bvid) return null;
+		// 抖音官方内嵌播放器强制显示底部作者信息条，无法隐藏，已取消抖音在线播放（仅保留本地播放）
+		if (isDouyin) return null;
+		if (isYouTube) {
+			return `https://www.youtube.com/embed/${encodeURIComponent(bvid)}?autoplay=1`;
+		}
+		if (isTikTok) {
+			// TikTok 官方内嵌播放器（无 @ 句柄要求）：https://www.tiktok.com/embed/v2/{id}
+			return `https://www.tiktok.com/embed/v2/${encodeURIComponent(bvid)}`;
+		}
 		const currentPage = getCurrentPageInfo();
 		const pageNumber = currentPage?.pid && currentPage.pid > 0 ? currentPage.pid : 1;
 		const params = new URLSearchParams({
@@ -77,9 +148,11 @@
 	function getEmbeddedPlayerTitle() {
 		const currentPage = getCurrentPageInfo();
 		if (!currentPage) {
-			return videoData?.video.name ? `B站内嵌播放器 - ${videoData.video.name}` : 'B站内嵌播放器';
+			return videoData?.video.name
+				? `${platformLabel}内嵌播放器 - ${videoData.video.name}`
+				: `${platformLabel}内嵌播放器`;
 		}
-		return `B站内嵌播放器 - P${currentPage.pid} ${currentPage.name}`;
+		return `${platformLabel}内嵌播放器 - P${currentPage.pid} ${currentPage.name}`;
 	}
 
 	function resetPlaybackState(options?: { keepPlayerVisible?: boolean; keepPlayMode?: boolean }) {
@@ -87,10 +160,30 @@
 		chargeLockedDisplayMode = null;
 		if (!options?.keepPlayerVisible) {
 			showVideoPlayer = false;
+			imageViewMode = false;
+			currentImageIndex = 0;
 		}
 		if (!options?.keepPlayMode) {
 			onlinePlayMode = false;
 		}
+	}
+
+	function showImageGallery() {
+		if (imageUrls.length === 0) return;
+		currentImageIndex = 0;
+		imageViewMode = true;
+		onlinePlayMode = false;
+		showVideoPlayer = true;
+	}
+
+	function showPreviousImage() {
+		if (imageUrls.length <= 1) return;
+		currentImageIndex = (safeImageIndex - 1 + imageUrls.length) % imageUrls.length;
+	}
+
+	function showNextImage() {
+		if (imageUrls.length <= 1) return;
+		currentImageIndex = (safeImageIndex + 1) % imageUrls.length;
 	}
 
 	function parseBeijingTimestamp(value?: string | null): Date | null {
@@ -241,7 +334,7 @@
 	}
 
 	async function handleRefreshPageDanmaku(pageId: number) {
-		refreshingPageIds = new Set(refreshingPageIds).add(pageId);
+		refreshingPageIds = new SvelteSet(refreshingPageIds).add(pageId);
 		try {
 			const result = await api.refreshPageDanmaku(pageId);
 			toast.success('分页弹幕刷新完成', {
@@ -254,7 +347,7 @@
 				description: (error as ApiError).message
 			});
 		} finally {
-			const next = new Set(refreshingPageIds);
+			const next = new SvelteSet(refreshingPageIds);
 			next.delete(pageId);
 			refreshingPageIds = next;
 		}
@@ -263,6 +356,7 @@
 	// 响应式相关
 	const isMobileQuery = new IsMobile();
 	let isMobile: boolean = false;
+	// eslint-disable-next-line svelte/no-immutable-reactive-statements -- isMobileQuery.current 是 MediaQuery 的响应式 getter（svelte/reactivity），规则看不到，属误报
 	$: isMobile = isMobileQuery.current;
 
 	// 视频导航相关
@@ -286,7 +380,7 @@
 			if (currentIndexInPage > 0) {
 				// 当前页内有上一个视频
 				const prevVideoId = videoIds[currentIndexInPage - 1];
-				goto(`/video/${prevVideoId}`);
+				goto(videoDetailHref(prevVideoId));
 			} else if (currentPage > 0) {
 				// 需要加载上一页
 				const prevPage = currentPage - 1;
@@ -295,7 +389,7 @@
 				const state = get(appStateStore);
 				if (state.videoIds.length > 0) {
 					const lastVideoId = state.videoIds[state.videoIds.length - 1];
-					goto(`/video/${lastVideoId}`);
+					goto(videoDetailHref(lastVideoId));
 				}
 			}
 		} finally {
@@ -311,7 +405,7 @@
 			if (currentIndexInPage < videoIds.length - 1) {
 				// 当前页内有下一个视频
 				const nextVideoId = videoIds[currentIndexInPage + 1];
-				goto(`/video/${nextVideoId}`);
+				goto(videoDetailHref(nextVideoId));
 			} else if (currentPage < totalPages - 1) {
 				// 需要加载下一页
 				const nextPage = currentPage + 1;
@@ -320,7 +414,7 @@
 				const state = get(appStateStore);
 				if (state.videoIds.length > 0) {
 					const firstVideoId = state.videoIds[0];
-					goto(`/video/${firstVideoId}`);
+					goto(videoDetailHref(firstVideoId));
 				}
 			}
 		} finally {
@@ -331,6 +425,7 @@
 	async function loadPageVideos(pageNum: number) {
 		const state = get(appStateStore);
 		const params = buildVideosRequest({
+			platform: externalPlatform,
 			page: pageNum,
 			pageSize: state.pageSize,
 			query: state.query,
@@ -352,6 +447,7 @@
 	// 根据视频类型动态生成任务名称
 	$: videoTaskNames = (() => {
 		if (!videoData?.video) return ['视频封面', '视频信息', 'UP主头像', 'UP主信息', '分P下载'];
+		if (isExternal) return ['视频封面', '视频 NFO', 'UP主头像', 'UP主 person.nfo', '视频下载'];
 
 		const isBangumi = videoData.video.bangumi_title !== undefined;
 		if (isBangumi) {
@@ -398,7 +494,8 @@
 	}
 
 	async function loadVideoDetail() {
-		const videoId = Number.parseInt($page.params.id ?? '', 10);
+		const resourceId = $page.params.id ?? '';
+		const videoId = Number.parseInt(resourceId.replace(/^(youtube|douyin|tiktok)-/, ''), 10);
 		if (isNaN(videoId)) {
 			error = '无效的视频ID';
 			toast.error('无效的视频ID');
@@ -411,7 +508,13 @@
 		resetPlaybackState({ keepPlayerVisible: showVideoPlayer, keepPlayMode: showVideoPlayer });
 
 		try {
-			const result = await api.getVideo(videoId);
+			const previousState = get(appStateStore);
+			const targetPlatform = externalPlatform;
+			if (previousState.platform !== targetPlatform) {
+				setVideoIds([]);
+			}
+			setPlatform(targetPlatform);
+			const result = await api.getVideo(resourceId);
 			if (loadToken !== videoDetailLoadToken) return;
 			videoData = result.data;
 
@@ -445,6 +548,7 @@
 
 		while (currentPage < maxPages) {
 			const params = buildVideosRequest({
+				platform: externalPlatform,
 				page: currentPage,
 				pageSize,
 				query: state.query,
@@ -484,7 +588,7 @@
 				label: '视频管理',
 				onClick: () => {
 					const query = ToQuery($appStateStore);
-					goto(query ? `/videos?${query}` : '/videos');
+					goto(resolve(query ? `/videos?${query}` : '/videos'));
 				}
 			},
 			{ label: '视频详情', isActive: true }
@@ -503,14 +607,15 @@
 
 		statusEditorLoading = true;
 		try {
-			const result = await api.updateVideoStatus(videoData.video.id, request);
+			const result = await api.updateVideoStatus(routeResourceId, request);
 			const data = result.data;
 
 			if (data.success) {
 				// 更新本地数据
 				videoData = {
 					video: data.video,
-					pages: data.pages
+					pages: data.pages,
+					source: videoData.source
 				};
 				statusEditorOpen = false;
 				toast.success('状态更新成功');
@@ -527,9 +632,22 @@
 		}
 	}
 
-	// 打开B站页面
-	async function openBilibiliPage() {
+	// 打开平台原始页面
+	async function openExternalPage() {
 		try {
+			if (isExternal) {
+				const externalId = videoData?.video.bvid;
+				if (!externalId) throw new Error(`无法获取${platformLabel}视频标识`);
+				const sourceUrl =
+					(isTikTok && videoData?.video.url) ||
+					(isTikTok
+						? `https://www.tiktok.com/video/${encodeURIComponent(externalId)}`
+						: isDouyin
+							? `https://www.douyin.com/video/${encodeURIComponent(externalId)}`
+							: `https://www.youtube.com/watch?v=${encodeURIComponent(externalId)}`);
+				window.open(sourceUrl, '_blank');
+				return;
+			}
 			const videoId = getPlayVideoId();
 			const result = await api.getVideoBvid(videoId);
 			const bilibiliUrl = result.data.bilibili_url;
@@ -547,9 +665,9 @@
 				throw new Error('无法获取视频的B站标识信息');
 			}
 		} catch (error) {
-			console.error('获取B站链接失败:', error);
-			toast.error('无法获取B站链接', {
-				description: '该视频可能没有有效的B站链接信息'
+			console.error('获取平台链接失败:', error);
+			toast.error(`无法获取${platformLabel}链接`, {
+				description: `该视频可能没有有效的${platformLabel}链接信息`
 			});
 		}
 	}
@@ -563,7 +681,16 @@
 	// 获取视频播放源
 	function getVideoSource() {
 		const videoId = getPlayVideoId();
-		return videoId ? `/api/videos/stream/${videoId}` : undefined;
+		if (!videoId) return undefined;
+		const base = `/api/videos/stream/${isExternal ? `${externalPlatform}-${videoId}` : videoId}`;
+		// 外源图集作品里的视频段各自成页，播放时必须带上分页号，
+		// 否则切换分页后播放器仍然取第一段。
+		const pageCount = videoData?.pages?.length ?? 0;
+		const page = videoData?.pages?.[safePlayingPageIndex];
+		if (isExternal && pageCount > 1 && page) {
+			return `${base}?pid=${page.pid}`;
+		}
+		return base;
 	}
 
 	// 删除视频
@@ -573,7 +700,7 @@
 		deleting = true;
 		try {
 			const currentVideoId = videoData.video.id;
-			const result = await api.deleteVideo(currentVideoId);
+			const result = await api.deleteVideo(routeResourceId);
 			const data = result.data;
 			const queuedDelete = data.message?.includes('加入队列');
 
@@ -624,13 +751,13 @@
 							} else {
 								// 没有更多视频，返回视频管理页面
 								const query = ToQuery(state);
-								goto(query ? `/videos?${query}` : '/videos');
+								goto(resolve(query ? `/videos?${query}` : '/videos'));
 								return;
 							}
 						} else {
 							// 没有更多视频，返回视频管理页面
 							const query = ToQuery(state);
-							goto(query ? `/videos?${query}` : '/videos');
+							goto(resolve(query ? `/videos?${query}` : '/videos'));
 							return;
 						}
 					}
@@ -642,11 +769,11 @@
 					}
 
 					// 跳转到目标视频
-					goto(`/video/${targetVideoId}`);
+					goto(videoDetailHref(targetVideoId));
 				} else {
 					// 列表为空或没有更多视频，返回视频管理页面
 					const query = ToQuery(state);
-					goto(query ? `/videos?${query}` : '/videos');
+					goto(resolve(query ? `/videos?${query}` : '/videos'));
 				}
 			} else {
 				toast.error('视频删除失败', {
@@ -665,7 +792,7 @@
 </script>
 
 <svelte:head>
-	<title>{videoData?.video.name || '视频详情'} - Bili Sync</title>
+	<title>{videoData?.video.name || '视频详情'} - Bili Sync-up</title>
 </svelte:head>
 
 {#if loading}
@@ -676,7 +803,7 @@
 			<p class="text-destructive">{error}</p>
 			<button
 				class="text-muted-foreground hover:text-foreground text-sm transition-colors"
-				onclick={() => goto('/')}
+				onclick={() => goto(resolve('/'))}
 			>
 				返回首页
 			</button>
@@ -721,15 +848,15 @@
 					size="sm"
 					variant="outline"
 					class="{isMobile ? 'w-full' : 'shrink-0'} cursor-pointer"
-					onclick={openBilibiliPage}
-					title="在B站打开此视频"
+					onclick={openExternalPage}
+					title="在{platformLabel}打开此视频"
 				>
 					<svg class="mr-2 h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
 						<path
 							d="M9.64 7.64c.23-.5.36-1.05.36-1.64 0-2.21-1.79-4-4-4S2 3.79 2 6s1.79 4 4 4c.59 0 1.14-.13 1.64-.36L10 12l-2.36 2.36c-.5-.23-1.05-.36-1.64-.36-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4c0-.59-.13-1.14-.36-1.64L12 14l2.36 2.36c-.23.5-.36 1.05-.36 1.64 0 2.21 1.79 4 4 4s4-1.79 4-4-1.79-4-4-4c-.59 0-1.14.13-1.64.36L14 12l2.36-2.36c.5.23 1.05.36 1.64.36 2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4c0 .59.13 1.14.36 1.64L12 10 9.64 7.64z"
 						/>
 					</svg>
-					访问B站
+					访问 {platformLabel}
 				</Button>
 				<Button
 					size="sm"
@@ -769,18 +896,34 @@
 					download_status: videoData.video.download_status,
 					valid: videoData.video.valid,
 					is_charge_video: videoData.video.is_charge_video,
-					bangumi_title: videoData.video.bangumi_title
+					is_image_post: videoData.video.is_image_post,
+					image_urls: videoData.video.image_urls,
+					bangumi_title: videoData.video.bangumi_title,
+					skip_reason: videoData.video.skip_reason
 				}}
 				mode="detail"
+				resourceId={routeResourceId}
 				showActions={true}
 				customSubtitle=""
 				customMetaBadges={getVideoMetaBadges(videoData.video.upper_name, videoData.source)}
 				progressHeight="h-3"
 				gap="gap-2"
 				taskNames={videoTaskNames}
+				onReset={async (force) => {
+					await api.resetVideo(routeResourceId, force);
+					await loadVideoDetail();
+				}}
 			/>
 		</div>
 
+		{#if videoData.video.skip_reason}
+			<div
+				class="mb-4 rounded-lg border border-yellow-500/60 bg-yellow-50 p-3 text-sm text-yellow-900 dark:bg-yellow-950/30 dark:text-yellow-200"
+			>
+				⚠️ 该视频未达到设定的最低下载标准，已跳过下载，不会生成本地媒体文件。详情：{videoData.video
+					.skip_reason}
+			</div>
+		{/if}
 		<!-- 下载路径信息 -->
 		{#if videoData.video.path || (videoData.pages && videoData.pages.length > 0 && videoData.pages[0].path)}
 			<div class="bg-muted mb-4 rounded-lg border {isMobile ? 'p-3' : 'p-4'}">
@@ -790,9 +933,9 @@
 						<div class="space-y-1">
 							<div class="text-muted-foreground text-xs">保存路径</div>
 							<div
-								class="bg-card rounded border {isMobile ? 'px-2 py-2' : 'px-3 py-2'} font-mono {isMobile
-									? 'text-xs'
-									: 'text-sm'} break-all"
+								class="bg-card rounded border {isMobile
+									? 'px-2 py-2'
+									: 'px-3 py-2'} font-mono {isMobile ? 'text-xs' : 'text-sm'} break-all"
 							>
 								{normalizeDisplayPath(videoData.video.path)}
 							</div>
@@ -802,9 +945,9 @@
 						<div class="space-y-1">
 							<div class="text-muted-foreground text-xs">视频文件路径</div>
 							<div
-								class="bg-card rounded border {isMobile ? 'px-2 py-2' : 'px-3 py-2'} font-mono {isMobile
-									? 'text-xs'
-									: 'text-sm'} break-all"
+								class="bg-card rounded border {isMobile
+									? 'px-2 py-2'
+									: 'px-3 py-2'} font-mono {isMobile ? 'text-xs' : 'text-sm'} break-all"
 							>
 								{normalizeDisplayPath(videoData.pages[0].path)}
 							</div>
@@ -818,22 +961,50 @@
 	<section>
 		{#if videoData.pages && videoData.pages.length > 0}
 			<div class="mb-4 flex {isMobile ? 'flex-col gap-2' : 'items-center justify-between'}">
-				<h2 class="{isMobile ? 'text-lg' : 'text-xl'} font-semibold">分页列表</h2>
+				<h2 class="{isMobile ? 'text-lg' : 'text-xl'} font-semibold">
+					{isMangaChapter ? '漫画分页' : '分页列表'}
+				</h2>
 				<div class="flex {isMobile ? 'flex-col gap-2' : 'items-center gap-2'}">
 					<div class="text-muted-foreground text-sm">
-						共 {videoData.pages.length} 个分页
+						{isMangaChapter
+							? `共 ${videoData.pages.length} 页（整话存于同一个 CBZ 压缩包）`
+							: `共 ${videoData.pages.length} 个分页`}
 					</div>
-					<Button
-						size="sm"
-						variant="outline"
-						class={isMobile ? 'w-full' : ''}
-						title={getRefreshVideoDanmakuTitle()}
-						onclick={handleRefreshVideoDanmaku}
-						disabled={refreshingVideoDanmaku}
-					>
-						<RefreshCwIcon class="mr-2 h-4 w-4 {refreshingVideoDanmaku ? 'animate-spin' : ''}" />
-						{refreshingVideoDanmaku ? '刷新中...' : '刷新全部弹幕'}
-					</Button>
+					{#if isMangaChapter}
+						<Button
+							size="sm"
+							variant="default"
+							class={isMobile ? 'w-full' : ''}
+							title="在网页里阅读本话（读取本地 CBZ，与分页下载状态无关）"
+							onclick={() => {
+								currentPlayingPageIndex = 0;
+								imageViewMode = false;
+								onlinePlayMode = false;
+								chargeLockedDisplayMode = null;
+								showVideoPlayer = true;
+							}}
+						>
+							<BookOpenIcon class="mr-2 h-4 w-4" />
+							阅读本话
+						</Button>
+					{/if}
+					{#if !isExternal}
+						<Button
+							size="sm"
+							variant="outline"
+							class={isMobile ? 'w-full' : ''}
+							title={getRefreshVideoDanmakuTitle()}
+							onclick={handleRefreshVideoDanmaku}
+							disabled={refreshingVideoDanmaku}
+						>
+							<RefreshCwIcon class="mr-2 h-4 w-4 {refreshingVideoDanmaku ? 'animate-spin' : ''}" />
+							{refreshingVideoDanmaku ? '刷新中...' : '刷新全部弹幕'}
+						</Button>
+					{:else}
+						<div class="text-muted-foreground text-sm">
+							字幕和直播聊天随下载任务同步；源站未提供时按跳过完成
+						</div>
+					{/if}
 				</div>
 			</div>
 
@@ -847,7 +1018,7 @@
 							? '280px'
 							: '320px'}, 1fr));"
 					>
-						{#each videoData.pages as pageInfo, index (pageInfo.id)}
+						{#each videoData.pages as pageInfo, index (`${pageInfo.id}-${pageInfo.pid}`)}
 							<div class="space-y-3">
 								<VideoCard
 									video={{
@@ -860,109 +1031,166 @@
 										cover: '',
 										download_status: pageInfo.download_status,
 										valid: true,
-										is_charge_video: videoData.video.is_charge_video
+										is_charge_video: videoData.video.is_charge_video,
+										is_image_post: videoData.video.is_image_post,
+										skip_reason: videoData.video.skip_reason
 									}}
+									resourceId={routeResourceId}
 									mode="page"
 									showActions={false}
 									customTitle="P{pageInfo.pid}: {pageInfo.name}"
 									customSubtitle=""
-									taskNames={['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
+									taskNames={isExternal
+										? [
+												'视频封面',
+												'视频内容',
+												'视频 NFO',
+												isDouyin || isTikTok ? '作品信息' : '直播聊天',
+												'视频字幕'
+											]
+										: ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
 									showProgress={true}
 								/>
 
-								<div
-									class="bg-muted/40 flex items-center justify-between gap-3 rounded-lg border px-3 py-2"
-								>
-									<div class="min-w-0">
-										<div
-											class="text-muted-foreground cursor-help text-xs"
-											title={getDanmakuSyncTitle(
-												pageInfo.danmaku_sync_generation,
-												pageInfo.danmaku_last_synced_at
-											)}
-										>
-											弹幕同步
-										</div>
-										<div
-											class="cursor-help truncate text-sm font-medium"
-											title={getDanmakuSyncTitle(
-												pageInfo.danmaku_sync_generation,
-												pageInfo.danmaku_last_synced_at
-											)}
-										>
-											{getDanmakuStageLabel(pageInfo.danmaku_sync_generation)}
+								{#if !isExternal}
+									<div
+										class="bg-muted/40 flex items-center justify-between gap-3 rounded-lg border px-3 py-2"
+									>
+										<div class="min-w-0">
+											<div
+												class="text-muted-foreground cursor-help text-xs"
+												title={getDanmakuSyncTitle(
+													pageInfo.danmaku_sync_generation,
+													pageInfo.danmaku_last_synced_at
+												)}
+											>
+												弹幕同步
+											</div>
+											<div
+												class="cursor-help truncate text-sm font-medium"
+												title={getDanmakuSyncTitle(
+													pageInfo.danmaku_sync_generation,
+													pageInfo.danmaku_last_synced_at
+												)}
+											>
+												{getDanmakuStageLabel(pageInfo.danmaku_sync_generation)}
+												{#if pageInfo.danmaku_last_synced_at}
+													· {getRelativeDanmakuTime(pageInfo.danmaku_last_synced_at)}
+												{:else}
+													· 未同步
+												{/if}
+											</div>
 											{#if pageInfo.danmaku_last_synced_at}
-												· {getRelativeDanmakuTime(pageInfo.danmaku_last_synced_at)}
-											{:else}
-												· 未同步
+												<div
+													class="text-muted-foreground cursor-help text-[11px]"
+													title={getDanmakuLastSyncedTitle(pageInfo.danmaku_last_synced_at)}
+												>
+													上次刷新：{pageInfo.danmaku_last_synced_at}
+												</div>
+												<div class="text-muted-foreground flex items-center gap-1 text-[11px]">
+													<span
+														class="cursor-help"
+														title="显示最近一次写入到弹幕文件的条数。首次刷新通常是全量写入，之后会按日期增量追加。"
+													>
+														上次写入：{formatDanmakuWriteCount(pageInfo.danmaku_last_write_count)}
+													</span>
+												</div>
 											{/if}
 										</div>
-										{#if pageInfo.danmaku_last_synced_at}
-											<div
-												class="text-muted-foreground cursor-help text-[11px]"
-												title={getDanmakuLastSyncedTitle(pageInfo.danmaku_last_synced_at)}
-											>
-												上次刷新：{pageInfo.danmaku_last_synced_at}
-											</div>
-											<div class="text-muted-foreground flex items-center gap-1 text-[11px]">
-												<span
-													class="cursor-help"
-													title="显示最近一次写入到弹幕文件的条数。首次刷新通常是全量写入，之后会按日期增量追加。"
-												>
-													上次写入：{formatDanmakuWriteCount(pageInfo.danmaku_last_write_count)}
-												</span>
-											</div>
-										{/if}
+										<Button
+											size="sm"
+											variant="outline"
+											class="shrink-0"
+											title={getRefreshPageDanmakuTitle(pageInfo.path)}
+											onclick={() => handleRefreshPageDanmaku(pageInfo.id)}
+											disabled={isRefreshingPage(pageInfo.id) || !pageInfo.path}
+										>
+											<RefreshCwIcon
+												class="mr-2 h-4 w-4 {isRefreshingPage(pageInfo.id) ? 'animate-spin' : ''}"
+											/>
+											{isRefreshingPage(pageInfo.id) ? '刷新中...' : '刷新弹幕'}
+										</Button>
 									</div>
-									<Button
-										size="sm"
-										variant="outline"
-										class="shrink-0"
-										title={getRefreshPageDanmakuTitle(pageInfo.path)}
-										onclick={() => handleRefreshPageDanmaku(pageInfo.id)}
-										disabled={isRefreshingPage(pageInfo.id) || !pageInfo.path}
-									>
-										<RefreshCwIcon
-											class="mr-2 h-4 w-4 {isRefreshingPage(pageInfo.id) ? 'animate-spin' : ''}"
-										/>
-										{isRefreshingPage(pageInfo.id) ? '刷新中...' : '刷新弹幕'}
-									</Button>
-								</div>
+								{:else}
+									<div class="bg-muted/40 rounded-lg border px-3 py-2 text-sm">
+										<div class="font-medium">
+											{isDouyin
+												? '抖音作品附属文件'
+												: isTikTok
+													? 'TikTok 作品附属文件'
+													: 'YouTube 字幕 / 直播聊天'}
+										</div>
+										<div class="text-muted-foreground text-xs">
+											{isDouyin || isTikTok
+												? '封面、NFO、作者头像和 person.nfo 与媒体一起由现有下载链路生成。'
+												: '源站提供字幕或直播聊天时使用项目统一下载器保存；普通视频无直播聊天、无字幕时显示为已跳过。'}
+										</div>
+									</div>
+								{/if}
 
 								<!-- 播放按钮区域 -->
+								{#if imagePostVideoOnly}
+									<div class="text-muted-foreground mb-2 text-center text-xs">
+										本条作品由 {videoData?.pages?.length ?? 1} 段动态组成，没有可查看的原图； 每一段都是独立视频，点对应分段的「播放视频」即可逐段查看。
+									</div>
+								{:else if isImagePost && !imagePostVideoEnabled}
+									<div class="text-muted-foreground mb-2 text-center text-xs">
+										该视频源已关闭图文作品合成视频，仅保留原图与配乐。
+									</div>
+								{/if}
 								<div class="flex justify-center gap-2">
-									{#if pageInfo.download_status[1] === 7}
+									{#if isImagePost && !imagePostVideoOnly}
 										<Button
 											size="sm"
 											variant="default"
 											class="flex-1"
-											title="本地播放"
+											title={imageUrls.length > 0
+												? `查看 ${imageUrls.length} 张已下载原图`
+												: '原图尚未下载完成'}
+											onclick={showImageGallery}
+											disabled={imageUrls.length === 0}
+										>
+											<ImageIcon class="mr-2 h-4 w-4" />
+											{imageUrls.length > 0 ? `查看图片（${imageUrls.length}）` : '图片尚未下载'}
+										</Button>
+									{/if}
+									{#if !isMangaChapter && pageInfo.download_status[1] === 7 && showLocalVideoButton}
+										<Button
+											size="sm"
+											variant="default"
+											class="flex-1"
+											title="播放已下载视频"
 											onclick={() => {
 												currentPlayingPageIndex = index;
+												imageViewMode = false;
 												onlinePlayMode = false;
+												chargeLockedDisplayMode = null;
+												showVideoPlayer = true;
+												if (videoData?.video.skip_reason) showSkipReasonToast();
+											}}
+										>
+											<PlayIcon class="mr-2 h-4 w-4" />
+											播放视频
+										</Button>
+									{/if}
+									{#if getEmbeddedPlayerUrl() && !isMangaChapter && (!isImagePost || isExternal)}
+										<Button
+											size="sm"
+											variant="outline"
+											class="flex-1"
+											title="{platformLabel}内嵌播放（清晰度由平台控制）"
+											onclick={() => {
+												currentPlayingPageIndex = index;
+												imageViewMode = false;
+												onlinePlayMode = true;
 												chargeLockedDisplayMode = null;
 												showVideoPlayer = true;
 											}}
 										>
 											<PlayIcon class="mr-2 h-4 w-4" />
-											本地播放
+											在线播放
 										</Button>
 									{/if}
-									<Button
-										size="sm"
-										variant="outline"
-										class="flex-1"
-										title="B站内嵌播放（清晰度由B站控制）"
-										onclick={() => {
-											currentPlayingPageIndex = index;
-											onlinePlayMode = true;
-											chargeLockedDisplayMode = null;
-											showVideoPlayer = true;
-										}}
-									>
-										<PlayIcon class="mr-2 h-4 w-4" />
-										B站内嵌
-									</Button>
 								</div>
 							</div>
 						{/each}
@@ -971,23 +1199,41 @@
 
 				<!-- 右侧/下方：视频播放器 -->
 				{#if showVideoPlayer && videoData}
-					<div class="w-full shrink-0 xl:w-[45%] 2xl:w-[40%]">
+					<div
+						class="w-full shrink-0 {isMangaChapter
+							? 'xl:w-[60%] 2xl:w-[55%]'
+							: 'xl:w-[45%] 2xl:w-[40%]'}"
+					>
 						<div class="sticky top-4">
 							<div class="mb-4 flex items-center justify-between">
 								<div class="flex items-center gap-2">
-									<h3 class="text-lg font-semibold">视频播放</h3>
+									<h3 class="text-lg font-semibold">
+										{imageViewMode ? '图片查看' : isMangaChapter ? '漫画阅读' : '视频播放'}
+									</h3>
 									<span
-										class="rounded px-2 py-1 text-sm {onlinePlayMode
-											? 'bg-blue-100 text-blue-700'
-											: 'bg-gray-100 text-gray-700'}"
+										class="rounded px-2 py-1 text-sm {isMangaChapter
+											? 'bg-emerald-100 text-emerald-700'
+											: imageViewMode
+												? 'bg-fuchsia-100 text-fuchsia-700'
+												: onlinePlayMode
+													? 'bg-blue-100 text-blue-700'
+													: 'bg-gray-100 text-gray-700'}"
 									>
-										{onlinePlayMode ? 'B站内嵌播放' : '本地播放'}
+										{isMangaChapter
+											? '漫画阅读'
+											: imageViewMode
+												? `图文原图 ${safeImageIndex + 1}/${imageUrls.length}`
+												: onlinePlayMode
+													? `${platformLabel}内嵌播放`
+													: '本地播放'}
 									</span>
 								</div>
 								<div class="flex items-center gap-2">
-									<Button size="sm" variant="ghost" onclick={togglePlayMode}>
-										{onlinePlayMode ? '切换到本地' : '切换到B站内嵌'}
-									</Button>
+									{#if getEmbeddedPlayerUrl() && !imageViewMode && !isMangaChapter}
+										<Button size="sm" variant="ghost" onclick={togglePlayMode}>
+											{onlinePlayMode ? '切换到本地' : `切换到${platformLabel}内嵌`}
+										</Button>
+									{/if}
 									<Button size="sm" variant="outline" onclick={() => (showVideoPlayer = false)}>
 										<XIcon class="mr-2 h-4 w-4" />
 										关闭
@@ -996,77 +1242,154 @@
 							</div>
 
 							<!-- 当前播放的分页信息 -->
-							{#if videoData.pages.length > 1}
+							{#if videoData.pages.length > 1 && !isMangaChapter}
 								<div class="mb-2 text-sm text-gray-600">
 									正在播放: P{videoData.pages[safePlayingPageIndex].pid} - {videoData.pages[
 										safePlayingPageIndex
 									].name}
 								</div>
 							{/if}
-							{#if onlinePlayMode}
+							{#if onlinePlayMode && !imageViewMode}
 								<div class="mb-3 text-sm text-gray-500">
-									当前为 B 站内嵌播放，清晰度和码率由 B 站播放器控制，不继承 bili-sync
+									当前为 {platformLabel}内嵌播放，清晰度和码率由平台播放器控制，不继承 bili-sync
 									的清晰度设置。
 								</div>
 							{/if}
 
-							<div class="overflow-hidden rounded-lg bg-black">
-								{#if chargeLockedDisplayMode === 'local' && !onlinePlayMode}
-									<div class="flex h-64 items-center justify-center text-white">
-										<div>充电视频未充电</div>
-									</div>
-								{:else if onlinePlayMode}
-									{#if getEmbeddedBilibiliPlayerUrl()}
-										{#key `${currentVideoId}-${currentPlayingPageIndex}-${onlinePlayMode}`}
-											<iframe
-												class="embedded-player-frame block h-auto w-full border-0"
-												style="aspect-ratio: 16/9; max-height: 70vh;"
-												src={getEmbeddedBilibiliPlayerUrl() ?? undefined}
-												title={getEmbeddedPlayerTitle()}
-												allow="autoplay; fullscreen"
-												referrerpolicy="strict-origin-when-cross-origin"
-											></iframe>
-										{/key}
-									{:else}
+							{#if videoData.video.skip_reason}
+								<div
+									class="mb-3 rounded-lg border border-yellow-500/60 bg-yellow-50 p-3 text-sm text-yellow-900 dark:bg-yellow-950/30 dark:text-yellow-200"
+								>
+									⚠️ 该视频未达到最低下载标准，未下载本地媒体，无法进行本地播放。
+								</div>
+							{/if}
+							{#if isMangaChapter}
+								<!-- 阅读器整块最多占满一屏：窗口特别矮时面板内部自己滚动，
+								     不让底部翻页控件被 sticky 面板顶到可视区域外面 -->
+								<div class="bg-card max-h-[calc(100vh-6rem)] overflow-y-auto rounded-lg border p-3">
+									<MangaReader videoId={videoData.video.id} chapterTitle={videoData.video.name} />
+								</div>
+							{:else}
+								<div class="overflow-hidden rounded-lg bg-black">
+									{#if imageViewMode && imageUrls.length > 0}
+										<img
+											src={imageUrls[safeImageIndex]}
+											alt={`${videoData.video.name} - 第 ${safeImageIndex + 1} 张原图`}
+											class="block h-auto max-h-[70vh] w-full object-contain"
+										/>
+									{:else if chargeLockedDisplayMode === 'local' && !onlinePlayMode}
 										<div class="flex h-64 items-center justify-center text-white">
-											<div>当前视频缺少B站标识，无法内嵌播放</div>
+											<div>
+												{isTikTok
+													? '你所在国家或地区无法下载此视频'
+													: isDouyin
+														? '付费视频未付费'
+														: '充电视频未充电'}
+											</div>
 										</div>
+									{:else if onlinePlayMode}
+										{#if getEmbeddedPlayerUrl()}
+											{#key `${currentVideoId}-${currentPlayingPageIndex}-${onlinePlayMode}`}
+												<iframe
+													class="embedded-player-frame block border-0 {isDouyin || isTikTok
+														? 'mx-auto w-auto'
+														: 'h-auto w-full'}"
+													style={embeddedFrameStyle}
+													src={getEmbeddedPlayerUrl() ?? undefined}
+													title={getEmbeddedPlayerTitle()}
+													allow="autoplay; fullscreen"
+													referrerpolicy="unsafe-url"
+												></iframe>
+											{/key}
+										{:else}
+											<div class="flex h-64 items-center justify-center text-white">
+												<div>当前视频缺少 {platformLabel} 标识，无法内嵌播放</div>
+											</div>
+										{/if}
+									{:else}
+										{#key `${currentVideoId}-${currentPlayingPageIndex}-${onlinePlayMode}`}
+											<div class="video-container relative" role="group">
+												<video
+													controls
+													autoplay
+													class="h-auto w-full"
+													style="aspect-ratio: 16/9; max-height: 70vh;"
+													src={getVideoSource()}
+													onerror={(event) => {
+														console.warn('视频加载错误:', event);
+														if (videoData?.video.is_charge_video) {
+															chargeLockedDisplayMode = 'local';
+															showChargeLockedToast('local');
+														} else if (videoData?.video.skip_reason) {
+															showSkipReasonToast();
+														}
+													}}
+													onloadstart={() => {
+														console.log('开始加载视频:', getVideoSource());
+													}}
+												>
+													<!-- 默认空字幕轨道用于无障碍功能 -->
+													<track kind="captions" srclang="zh" label="无字幕" default />
+													您的浏览器不支持视频播放。
+												</video>
+											</div>
+										{/key}
 									{/if}
-								{:else}
-									{#key `${currentVideoId}-${currentPlayingPageIndex}-${onlinePlayMode}`}
-										<div class="video-container relative" role="group">
-											<video
-												controls
-												autoplay
-												class="h-auto w-full"
-												style="aspect-ratio: 16/9; max-height: 70vh;"
-												src={getVideoSource()}
-												onerror={(event) => {
-													console.warn('视频加载错误:', event);
-													if (videoData?.video.is_charge_video) {
-														chargeLockedDisplayMode = 'local';
-														showChargeLockedToast('local');
-													}
-												}}
-												onloadstart={() => {
-													console.log('开始加载视频:', getVideoSource());
-												}}
+								</div>
+							{/if}
+
+							{#if imageViewMode && imageUrls.length > 0}
+								<div class="mt-3 space-y-3">
+									<div class="flex items-center justify-between gap-3">
+										<Button
+											size="sm"
+											variant="outline"
+											onclick={showPreviousImage}
+											disabled={imageUrls.length <= 1}
+										>
+											<ChevronLeftIcon class="mr-1 h-4 w-4" />上一张
+										</Button>
+										<span class="text-muted-foreground text-sm"
+											>第 {safeImageIndex + 1} / {imageUrls.length} 张</span
+										>
+										<Button
+											size="sm"
+											variant="outline"
+											onclick={showNextImage}
+											disabled={imageUrls.length <= 1}
+										>
+											下一张<ChevronRightIcon class="ml-1 h-4 w-4" />
+										</Button>
+									</div>
+									<div class="flex max-w-full gap-2 overflow-x-auto pb-1">
+										{#each imageUrls as imageUrl, imageIndex (imageUrl)}
+											<button
+												type="button"
+												class="shrink-0 overflow-hidden rounded border-2 transition-colors {safeImageIndex ===
+												imageIndex
+													? 'border-primary'
+													: 'border-transparent'}"
+												onclick={() => (currentImageIndex = imageIndex)}
+												title={`查看第 ${imageIndex + 1} 张原图`}
 											>
-												<!-- 默认空字幕轨道用于无障碍功能 -->
-												<track kind="captions" srclang="zh" label="无字幕" default />
-												您的浏览器不支持视频播放。
-											</video>
-										</div>
-									{/key}
-								{/if}
-							</div>
+												<img
+													src={imageUrl}
+													alt={`第 ${imageIndex + 1} 张缩略图`}
+													class="h-16 w-16 object-cover"
+													loading="lazy"
+												/>
+											</button>
+										{/each}
+									</div>
+								</div>
+							{/if}
 
 							<!-- 分页选择按钮 -->
-							{#if videoData.pages.length > 1}
+							{#if videoData.pages.length > 1 && !imageViewMode && !isMangaChapter}
 								<div class="mt-4 space-y-2">
 									<div class="text-sm font-medium text-gray-700">选择分页:</div>
 									<div class="grid max-h-60 grid-cols-2 gap-2 overflow-y-auto">
-										{#each videoData.pages as page, index (page.id)}
+										{#each videoData.pages as page, index (`${page.id}-${page.pid}`)}
 											{#if onlinePlayMode || page.download_status[1] === 7}
 												<Button
 													size="sm"
@@ -1119,6 +1442,7 @@
 			video={videoData.video}
 			pages={videoData.pages}
 			loading={statusEditorLoading}
+			{isExternal}
 			onsubmit={handleStatusEditorSubmit}
 		/>
 	{/if}

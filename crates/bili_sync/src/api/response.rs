@@ -17,6 +17,12 @@ pub struct VideoSourcesResponse {
     pub watch_later: Vec<VideoSource>,
     #[serde(default)]
     pub bangumi: Vec<VideoSource>,
+    /// B 站课程（pugv / cheese）
+    #[serde(default)]
+    pub pugv: Vec<VideoSource>,
+    /// 哔哩哔哩漫画
+    #[serde(default)]
+    pub manga: Vec<VideoSource>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -43,6 +49,8 @@ pub struct VideoSourceTag {
     pub audio_only: bool,
     pub audio_only_m4a_only: bool,
     pub flat_folder: bool,
+    /// 图文作品是否生成幻灯片 MP4；非图文源固定为 true。
+    pub generate_image_post_video: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -111,6 +119,8 @@ pub struct SubmissionVideosResponse {
 pub struct SubmissionVideoInfo {
     pub bvid: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub cover: String,
     pub pubtime: String,
     pub duration: i32,
@@ -376,8 +386,21 @@ pub struct VideoInfo {
     pub cover: String,
     pub valid: bool,
     pub is_charge_video: bool,
+    pub is_image_post: bool,
+    /// 图集作品是否只由视频段组成（抖音多段视频/动态）：这类作品没有可查看的原图，
+    /// 前端据此显示「动态」徽标，并区分「本来没有原图」与「原图还没下载完」。
+    #[serde(default)]
+    pub image_post_video_only: bool,
+    #[serde(default)]
+    pub is_story: bool, // 抖音「日常」（story）作品标记
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_urls: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bangumi_title: Option<String>, // 番剧真实标题，用于番剧类型视频的显示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>, // 平台原始视频地址（YouTube/抖音/TikTok 外部平台使用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>, // 主动跳过下载的原因（如未达到最低分辨率）；None 表示正常
 }
 
 impl From<(i32, String, String, String, String, i32, u32, String, bool, bool)> for VideoInfo {
@@ -406,7 +429,13 @@ impl From<(i32, String, String, String, String, i32, u32, String, bool, bool)> f
             cover,
             valid,
             is_charge_video,
+            is_image_post: false,
+            image_post_video_only: false,
+            is_story: false,
+            image_urls: Vec::new(),
             bangumi_title: None, // 默认为None，将在API层根据视频类型填充
+            url: None,
+            skip_reason: None,
         }
     }
 }
@@ -487,6 +516,7 @@ pub struct ConfigResponse {
     pub parallel_download_enabled: bool,
     pub parallel_download_threads: usize,
     pub parallel_download_use_aria2: bool,
+    pub parallel_download_googlevideo_max_connections: usize,
     // 视频质量设置
     pub video_max_quality: String,
     pub video_min_quality: String,
@@ -497,6 +527,7 @@ pub struct ConfigResponse {
     pub no_dolby_audio: bool,
     pub no_hdr: bool,
     pub no_hires: bool,
+    pub prefer_douyin_original: bool,
     // 弹幕设置
     pub danmaku_duration: f64,
     pub danmaku_font: String,
@@ -552,7 +583,7 @@ pub struct ConfigResponse {
     pub large_source_playurl_limit: usize,
     pub large_source_playurl_duration_ms: u64,
     pub audio_only_use_low_qn_for_playurl: bool,
-    // UP主投稿源扫描策略
+    // B站合集/收藏夹/投稿源扫描策略
     pub submission_scan_batch_size: usize,
     pub submission_adaptive_scan: bool,
     pub submission_adaptive_max_hours: u64,
@@ -564,6 +595,20 @@ pub struct ConfigResponse {
     pub aria2_health_check_interval: u64,
     // 多P视频目录结构配置
     pub multi_page_use_season_structure: bool,
+    // 结构变化（如单P变多P）后自动把已下载分页迁入 Season 结构
+    pub auto_reorganize_pages: bool,
+    // 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
+    pub filename_strict_cleaning: bool,
+    /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
+    pub paused_scan_platforms: Vec<String>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板（key 形如 `youtube:channel`）
+    pub quick_subscribe_paths: std::collections::BTreeMap<String, String>,
+    /// 下载暂存目录（未配置时为空字符串）
+    pub download_staging_dir: String,
+    /// 历史下载暂存目录（切换暂存目录后遗留的旧目录，可在设置页清理残留）
+    pub download_staging_previous_dirs: Vec<String>,
+    /// 自动创建的下载暂存目录（暂存目录留空时按视频源目录派生，可在设置页清理残留）
+    pub download_staging_auto_dirs: Vec<String>,
     // 合集目录结构配置
     pub collection_use_season_structure: bool,
     // 番剧目录结构配置
@@ -578,9 +623,16 @@ pub struct ConfigResponse {
     pub submission_quick_subscribe_path: String,
     // 添加源页：番剧快捷订阅路径模板
     pub bangumi_quick_subscribe_path: String,
+    pub pugv_quick_subscribe_path: String,
+    // 添加源页：漫画快捷订阅路径模板
+    pub manga_quick_subscribe_path: String,
     // ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
     pub ffmpeg_path: String,
     pub split_chapters_after_download: bool,
+    // 外源网络代理（YouTube/TikTok 等平台共用）
+    pub proxy: String,
+    // 兼容旧配置：旧版仅 YouTube 使用的代理字段
+    pub youtube_proxy: String,
     // B站凭证信息
     pub credential: Option<CredentialInfo>,
     // 推送通知配置
@@ -591,6 +643,17 @@ pub struct ConfigResponse {
     pub ai_rename: AiRenameConfigResponse,
     // 服务器绑定地址
     pub bind_address: String,
+}
+
+/// 清理下载暂存残留响应
+#[derive(Serialize, ToSchema)]
+pub struct StagingCleanupResponse {
+    /// 本次删除的残留文件数量
+    pub removed_files: usize,
+    /// 本次释放的字节数
+    pub removed_bytes: u64,
+    /// 实际清理过的暂存根目录（当前暂存目录与历史暂存目录）
+    pub cleaned_roots: Vec<String>,
 }
 
 // 文件命名预览响应结构体
@@ -702,6 +765,92 @@ pub struct BangumiSeasonInfo {
 pub struct BangumiSeasonsResponse {
     pub success: bool,
     pub data: Vec<BangumiSeasonInfo>,
+}
+
+/// 讲师（UP 主）名下的一门课程
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PugvCourseItem {
+    pub season_id: String,
+    pub title: String,
+    pub cover: Option<String>,
+    /// 课时数
+    pub episode_count: Option<i64>,
+    /// 课程列表里的进度文案，例如「已更新479课时」
+    pub status: Option<String>,
+    pub subtitle: Option<String>,
+}
+
+/// 讲师（UP 主）名下全部课程的响应
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PugvUpCoursesResponse {
+    pub success: bool,
+    pub up_id: String,
+    pub data: Vec<PugvCourseItem>,
+}
+
+/// 漫画一话里的单页（网页阅读器用）
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MangaChapterPageResponse {
+    /// 页号，从 0 起
+    pub index: usize,
+    /// CBZ 里的条目名（如 `0001.jpg`）
+    pub name: String,
+    pub size: u64,
+}
+
+/// 漫画一话的清单（网页阅读器用）
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MangaChapterResponse {
+    pub success: bool,
+    pub video_id: i32,
+    /// 话名
+    pub title: String,
+    /// CBZ 文件路径
+    pub path: String,
+    pub size_bytes: u64,
+    pub page_count: u64,
+    pub pages: Vec<MangaChapterPageResponse>,
+}
+
+/// 哔哩哔哩漫画搜索结果条目
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MangaSearchItemResponse {
+    /// comic_id，可直接作为漫画源 ID
+    pub comic_id: String,
+    pub title: String,
+    pub author: String,
+    pub cover: String,
+    /// 题材标签
+    pub styles: Vec<String>,
+    pub is_finish: bool,
+    /// 站点详情页链接
+    pub url: String,
+}
+
+/// 哔哩哔哩漫画关键词搜索响应
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MangaSearchResponse {
+    pub success: bool,
+    pub keyword: String,
+    pub page: u32,
+    /// 本页之后是否还有更多结果
+    pub has_more: bool,
+    pub results: Vec<MangaSearchItemResponse>,
+}
+
+/// 哔哩哔哩漫画作品信息（添加漫画源时自动填名用）
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MangaComicResponse {
+    pub success: bool,
+    /// 规范化后的 comic_id
+    pub comic_id: String,
+    pub title: String,
+    pub author: String,
+    pub cover: String,
+    pub intro: String,
+    /// 章节总数
+    pub episode_count: u64,
+    pub is_finish: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -994,13 +1143,64 @@ pub struct DashBoardResponse {
     pub enabled_collections: u64,
     pub enabled_submissions: u64,
     pub enabled_bangumi: u64,
+    /// 已启用的课程（pugv）源数量
+    pub enabled_pugv: u64,
+    /// 已启用的漫画源数量
+    pub enabled_manga: u64,
     pub enable_watch_later: bool,
     pub total_favorites: u64,
     pub total_collections: u64,
     pub total_submissions: u64,
     pub total_bangumi: u64,
+    /// 课程（pugv）源总数
+    pub total_pugv: u64,
+    /// 漫画源总数
+    pub total_manga: u64,
     pub total_watch_later: u64,
+    pub enabled_youtube_sources: u64,
+    pub total_youtube_sources: u64,
+    pub enabled_douyin_sources: u64,
+    pub total_douyin_sources: u64,
+    pub enabled_douyin_authors: u64,
+    pub total_douyin_authors: u64,
+    pub enabled_douyin_liked: u64,
+    pub total_douyin_liked: u64,
+    pub enabled_douyin_collections: u64,
+    pub total_douyin_collections: u64,
+    pub enabled_douyin_watch_later: u64,
+    pub total_douyin_watch_later: u64,
+    pub enabled_douyin_theaters: u64,
+    pub total_douyin_theaters: u64,
+    pub enabled_douyin_series: u64,
+    pub total_douyin_series: u64,
+    pub enabled_douyin_mixes: u64,
+    pub total_douyin_mixes: u64,
+    pub enabled_tiktok_sources: u64,
+    pub total_tiktok_sources: u64,
+    pub enabled_tiktok_authors: u64,
+    pub total_tiktok_authors: u64,
+    pub enabled_tiktok_liked: u64,
+    pub total_tiktok_liked: u64,
+    pub enabled_tiktok_collections: u64,
+    pub total_tiktok_collections: u64,
+    pub enabled_youtube_subscriptions: u64,
+    pub total_youtube_subscriptions: u64,
+    pub enabled_youtube_channels: u64,
+    pub total_youtube_channels: u64,
+    pub enabled_youtube_playlists: u64,
+    pub total_youtube_playlists: u64,
+    pub enabled_youtube_liked: u64,
+    pub total_youtube_liked: u64,
+    pub enabled_youtube_watch_later: u64,
+    pub total_youtube_watch_later: u64,
+    /// B 站近七日新增视频
     pub videos_by_day: Vec<DayCountPair>,
+    /// YouTube 近七日新增视频
+    pub youtube_videos_by_day: Vec<DayCountPair>,
+    /// 抖音近七日新增视频
+    pub douyin_videos_by_day: Vec<DayCountPair>,
+    /// TikTok 近七日新增视频
+    pub tiktok_videos_by_day: Vec<DayCountPair>,
     /// 当前监听状态
     pub monitoring_status: MonitoringStatus,
 }
@@ -1175,6 +1375,8 @@ pub struct LatestIngestItemResponse {
     pub status: String,
     /// 番剧系列名称（从share_copy的《》中提取）
     pub series_name: Option<String>,
+    /// 视频平台：bilibili / youtube / douyin / tiktok
+    pub platform: String,
 }
 
 // 最新入库列表响应
@@ -1213,6 +1415,9 @@ pub struct BatchRenameResponse {
     pub renamed_count: usize,
     pub skipped_count: usize,
     pub failed_count: usize,
+    /// 是否已成功加入后台任务队列（true 表示接口已立即返回，任务稍后由队列执行）
+    #[serde(default)]
+    pub queued: bool,
     pub message: String,
 }
 
@@ -1235,4 +1440,112 @@ pub struct ConfigMigrationReportResponse {
     pub mapped_keys: Vec<String>,
     pub unmapped_keys: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// 删除外源登录凭证（YouTube / 抖音 / TikTok）的结果。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CredentialClearResponse {
+    /// 平台标识：youtube / douyin / tiktok
+    pub platform: String,
+    /// 删除后是否仍处于登录状态（恒为 false）
+    pub logged_in: bool,
+    /// 面向用户的中文提示
+    pub message: String,
+}
+
+/// 网络代理连通性测试结果。
+#[derive(Serialize, ToSchema)]
+pub struct TestProxyResponse {
+    /// 是否成功连通谷歌官网
+    pub success: bool,
+    /// 测试耗时（毫秒）
+    pub latency_ms: u64,
+    /// 目标站点返回的 HTTP 状态码（成功时）
+    pub status: Option<u16>,
+    /// 失败原因
+    pub error: Option<String>,
+}
+
+/// 数据库管理：单个表的记录数统计。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseTableStat {
+    /// 表名
+    pub table: String,
+    /// 记录数
+    pub rows: i64,
+    /// 用户可读的中文表名说明
+    pub label: String,
+}
+
+/// 数据库管理：按状态统计。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseStatusCount {
+    pub status: String,
+    pub count: i64,
+}
+
+/// 数据库管理：数据库状态概览。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseStatusResponse {
+    /// 数据库文件路径
+    pub path: String,
+    /// 主库文件大小（字节）
+    pub db_size_bytes: u64,
+    /// WAL 文件大小（字节，0 表示不存在）
+    pub wal_size_bytes: u64,
+    /// 可回收空间（字节，VACUUM 可释放）
+    pub reclaimable_bytes: u64,
+    /// 各表记录数
+    pub tables: Vec<DatabaseTableStat>,
+    /// YouTube 视频下载状态统计
+    pub youtube_video_status: Vec<DatabaseStatusCount>,
+}
+
+/// 数据库管理：维护操作结果。
+#[derive(Debug, Serialize, ToSchema, Default)]
+pub struct DatabaseMaintenanceResponse {
+    pub success: bool,
+    pub message: String,
+    /// 本次删除的行数（清理类操作）
+    pub removed_rows: Option<u64>,
+    /// 备份文件路径（backup 操作）
+    pub backup_path: Option<String>,
+    /// 备份文件大小（字节，backup 操作）
+    pub backup_size_bytes: Option<u64>,
+    /// 操作前数据库大小（字节，vacuum/backup 操作）
+    pub size_before_bytes: Option<u64>,
+    /// 操作后数据库大小（字节，vacuum 操作）
+    pub size_after_bytes: Option<u64>,
+}
+
+/// 数据库备份文件信息。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseBackupInfo {
+    /// 备份文件名（data-backup-YYYYMMDD-HHMMSS.sqlite）
+    pub name: String,
+    /// 备份文件完整路径
+    pub path: String,
+    /// 文件大小（字节）
+    pub size_bytes: u64,
+    /// 创建时间（YYYY-MM-DD HH:MM:SS）
+    pub created_at: String,
+    /// 是否为外部导入的备份包（data-import-*.sqlite）
+    pub is_import: bool,
+}
+
+/// 数据库备份列表。
+#[derive(Debug, Serialize, ToSchema, Default)]
+pub struct DatabaseBackupListResponse {
+    pub backups: Vec<DatabaseBackupInfo>,
+}
+
+/// 数据库恢复结果。
+#[derive(Debug, Serialize, ToSchema, Default)]
+pub struct DatabaseRestoreResponse {
+    pub success: bool,
+    pub message: String,
+    /// 被恢复的备份文件名
+    pub backup_name: Option<String>,
+    /// 是否需要在重启后生效
+    pub restart_required: bool,
 }

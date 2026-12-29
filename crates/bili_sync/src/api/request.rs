@@ -6,11 +6,17 @@ use crate::bilibili::FilterOption;
 
 #[derive(Clone, Deserialize, IntoParams, Default)]
 pub struct VideosRequest {
+    /// 视频平台：bilibili（默认）或 youtube
+    pub platform: Option<String>,
+    /// YouTube 视频源 ID
+    pub youtube: Option<i32>,
     pub collection: Option<i32>,
     pub favorite: Option<i32>,
     pub submission: Option<i32>,
     pub watch_later: Option<i32>,
     pub bangumi: Option<i32>,
+    pub pugv: Option<i32>,
+    pub manga: Option<i32>,
     pub query: Option<String>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
@@ -225,6 +231,7 @@ pub struct UpdateConfigRequest {
     pub parallel_download_enabled: Option<bool>,
     pub parallel_download_threads: Option<usize>,
     pub parallel_download_use_aria2: Option<bool>,
+    pub parallel_download_googlevideo_max_connections: Option<usize>,
     // 视频质量设置
     pub video_max_quality: Option<String>,
     pub video_min_quality: Option<String>,
@@ -235,6 +242,7 @@ pub struct UpdateConfigRequest {
     pub no_dolby_audio: Option<bool>,
     pub no_hdr: Option<bool>,
     pub no_hires: Option<bool>,
+    pub prefer_douyin_original: Option<bool>,
     // 弹幕设置
     pub danmaku_duration: Option<f64>,
     pub danmaku_font: Option<String>,
@@ -290,7 +298,7 @@ pub struct UpdateConfigRequest {
     pub large_source_playurl_limit: Option<usize>,
     pub large_source_playurl_duration_ms: Option<u64>,
     pub audio_only_use_low_qn_for_playurl: Option<bool>,
-    // UP主投稿源扫描策略
+    // B站合集/收藏夹/投稿源扫描策略
     pub submission_scan_batch_size: Option<usize>,
     pub submission_adaptive_scan: Option<bool>,
     pub submission_adaptive_max_hours: Option<u64>,
@@ -302,6 +310,18 @@ pub struct UpdateConfigRequest {
     pub aria2_health_check_interval: Option<u64>,
     // 多P视频目录结构配置
     pub multi_page_use_season_structure: Option<bool>,
+    // 结构变化（如单P变多P）后自动把已下载分页迁入 Season 结构
+    pub auto_reorganize_pages: Option<bool>,
+    // 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
+    pub filename_strict_cleaning: Option<bool>,
+    /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
+    pub paused_scan_platforms: Option<Vec<String>>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板（key 形如 `youtube:channel`）。
+    ///
+    /// 缺省（None）= 不改；显式传空 map = 清空（不会回退旧字段 seed）。
+    pub quick_subscribe_paths: Option<std::collections::BTreeMap<String, String>>,
+    /// 下载暂存目录（留空字符串表示与目标目录相同）
+    pub download_staging_dir: Option<String>,
     // 合集目录结构配置
     pub collection_use_season_structure: Option<bool>,
     // 番剧目录结构配置
@@ -316,9 +336,17 @@ pub struct UpdateConfigRequest {
     pub submission_quick_subscribe_path: Option<String>,
     // 添加源页：番剧快捷订阅路径模板
     pub bangumi_quick_subscribe_path: Option<String>,
+    // 添加源页：课程快捷订阅路径模板
+    pub pugv_quick_subscribe_path: Option<String>,
+    // 添加源页：漫画快捷订阅路径模板
+    pub manga_quick_subscribe_path: Option<String>,
     // ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
     pub ffmpeg_path: Option<String>,
     pub split_chapters_after_download: Option<bool>,
+    // 外源网络代理（YouTube/TikTok 等平台共用）
+    pub proxy: Option<String>,
+    // 兼容旧配置：旧版仅 YouTube 使用的代理字段
+    pub youtube_proxy: Option<String>,
     // 风控验证配置
     pub risk_control_enabled: Option<bool>,
     pub risk_control_mode: Option<String>,
@@ -383,6 +411,31 @@ pub struct SearchRequest {
     pub page: u32, // 页码，默认1
     #[serde(default = "default_page_size")]
     pub page_size: u32, // 每页数量，默认20
+}
+
+/// 查询某个讲师（UP 主）名下所有课程的请求
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PugvUpCoursesRequest {
+    /// 讲师（UP 主）的 mid
+    pub up_id: String,
+}
+
+/// 查询哔哩哔哩漫画作品信息的请求
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MangaComicRequest {
+    /// 漫画 comic_id（可传 `mc25969` 或完整链接）
+    pub comic_id: String,
+}
+
+/// 关键词搜索漫画的请求
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MangaSearchRequest {
+    /// 搜索关键词（漫画名 / 作者名）
+    pub keyword: String,
+    #[serde(default = "default_page")]
+    pub page: u32,
+    #[serde(default = "default_page_size")]
+    pub page_size: u32,
 }
 
 fn default_page() -> u32 {
@@ -474,6 +527,10 @@ pub struct ResetSpecificTasksRequest {
     pub submission: Option<i32>,
     pub watch_later: Option<i32>,
     pub bangumi: Option<i32>,
+    pub pugv: Option<i32>,
+    pub manga: Option<i32>,
+    pub platform: Option<String>,
+    pub youtube: Option<i32>,
     // 与 /api/videos 的过滤参数保持一致，便于“按当前筛选批量重置”
     pub query: Option<String>,
     pub show_failed_only: Option<bool>,
@@ -585,4 +642,47 @@ pub struct ValidateRegexRequest {
 #[derive(Deserialize, IntoParams, ToSchema)]
 pub struct ConfigMigrationRequest {
     pub dry_run: Option<bool>,
+}
+
+/// 网络代理连通性测试请求：不传 proxy 时使用当前配置的外源代理。
+#[derive(Deserialize, ToSchema)]
+pub struct TestProxyRequest {
+    /// 待测试的代理地址（http/socks5）；为空时使用当前已保存配置。
+    pub proxy: Option<String>,
+}
+
+/// 数据库维护操作类型。
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseMaintenanceAction {
+    /// 清空图片代理缓存（image_proxy_cache）
+    ClearImageCache,
+    /// 清空 AI 对话历史（ai_conversation_history）
+    ClearAiHistory,
+    /// 清理已完成/失败的任务队列记录
+    ClearQueueHistory,
+    /// 清理孤立记录（来源已删除的 YouTube 视频、无主分P）
+    CleanOrphans,
+    /// VACUUM 压缩数据库
+    Vacuum,
+    /// 备份数据库（VACUUM INTO 快照）
+    Backup,
+    /// 清理旧日志文件（保留最近 7 天）
+    CleanLogs,
+}
+
+/// 数据库维护请求。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DatabaseMaintenanceRequest {
+    pub action: DatabaseMaintenanceAction,
+    /// 仅清理日志（CleanLogs）使用：保留最近 N 天（含今天），默认 7 天
+    #[serde(default)]
+    pub keep_days: Option<u32>,
+}
+
+/// 数据库恢复请求：指定要恢复的备份文件名。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RestoreDatabaseRequest {
+    /// 备份文件名（data-backup-YYYYMMDD-HHMMSS.sqlite）
+    pub backup_file: String,
 }
