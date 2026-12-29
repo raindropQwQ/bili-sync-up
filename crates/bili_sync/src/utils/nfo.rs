@@ -327,10 +327,6 @@ impl NFO<'_> {
                     .write_cdata_content_async(BytesCData::new(&movie_plot))
                     .await?;
                 writer.create_element("outline").write_empty_async().await?;
-                writer
-                    .create_element("lockdata")
-                    .write_text_content_async(BytesText::new("true"))
-                    .await?;
 
                 // 分级信息
                 if let Some(mpaa) = movie.mpaa {
@@ -704,10 +700,6 @@ impl NFO<'_> {
                     .write_cdata_content_async(BytesCData::new(&tvshow_plot))
                     .await?;
                 writer.create_element("outline").write_empty_async().await?;
-                writer
-                    .create_element("lockdata")
-                    .write_text_content_async(BytesText::new("true"))
-                    .await?;
 
                 // 评分信息
                 if let Some(rating) = tvshow.user_rating {
@@ -1065,10 +1057,6 @@ impl NFO<'_> {
                     .write_cdata_content_async(BytesCData::new(&episode_plot))
                     .await?;
                 writer.create_element("outline").write_empty_async().await?;
-                writer
-                    .create_element("lockdata")
-                    .write_text_content_async(BytesText::new("true"))
-                    .await?;
 
                 // 季集信息
                 writer
@@ -1436,10 +1424,6 @@ impl NFO<'_> {
                     .write_cdata_content_async(BytesCData::new(&season_plot))
                     .await?;
                 writer.create_element("outline").write_empty_async().await?;
-                writer
-                    .create_element("lockdata")
-                    .write_text_content_async(BytesText::new("true"))
-                    .await?;
 
                 // 评分信息
                 if let Some(rating) = season.user_rating {
@@ -2785,8 +2769,8 @@ mod tests {
 </person>"#,
         );
 
-        assert!(generated_movie.contains("<lockdata>true</lockdata>"));
-        assert!(generated_tvshow.contains("<lockdata>true</lockdata>"));
+        assert!(!generated_movie.contains("<lockdata>true</lockdata>"));
+        assert!(!generated_tvshow.contains("<lockdata>true</lockdata>"));
 
         let page = page::Model {
             name: "name".to_string(),
@@ -2801,10 +2785,10 @@ mod tests {
         assert!(generated_episode.contains("<season>1</season>"));
         assert!(generated_episode.contains("<episode>3</episode>"));
         assert!(generated_episode.contains(r#"<uniqueid type="bilibili" default="true">3</uniqueid>"#));
-        assert!(generated_episode.contains("<lockdata>true</lockdata>"));
+        assert!(!generated_episode.contains("<lockdata>true</lockdata>"));
 
         let generated_season = NFO::Season((&video).into()).generate_nfo().await.unwrap();
-        assert!(generated_season.contains("<lockdata>true</lockdata>"));
+        assert!(!generated_season.contains("<lockdata>true</lockdata>"));
     }
 
     #[tokio::test]
@@ -3048,7 +3032,7 @@ mod tests {
 
         assert!(generated_episode.contains("https://www.bilibili.com/video/BV1BangumiPlot/"));
         assert!(!generated_episode.contains("整季简介不应重复到每集"));
-        assert!(generated_episode.contains("<lockdata>true</lockdata>"));
+        assert!(!generated_episode.contains("<lockdata>true</lockdata>"));
     }
 
     #[tokio::test]
